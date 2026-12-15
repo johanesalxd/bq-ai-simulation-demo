@@ -64,8 +64,8 @@ All core datasets, GCS PDFs, Cloud Resource Connections, TimesFM 2.5, `gemini-3.
 | Mode / Flag | Scope & Residency | Cost / Behavior | Docs |
 | :--- | :--- | :--- | :--- |
 | Default (`preflight`/`up`/`run`) | Core Acts 1–8 pinned to `asia-southeast1` | On-demand BQ + regional Vertex AI; `$0/hr` idle | [Programmatic Analysis](https://docs.cloud.google.com/bigquery/docs/programmatic-analysis) |
-| `--with-knowledge-catalog` | Knowledge Catalog Data Profiling (`data-profile` scan, SG GA) | Regional DataScan in `asia-southeast1` | [Data Profiling](https://docs.cloud.google.com/knowledge-catalog/docs/data-profiling-overview) |
-| `--with-data-insights` | Opt-in Data Insights (`data-documentation` scan) | Uses global Gemini outside US/EU today | [Data Insights](https://docs.cloud.google.com/bigquery/docs/data-insights) |
+| `--with-knowledge-catalog` | Knowledge Catalog Data Profiling across all `showcase_tables` (SG GA) | Publishes + labels BigQuery Studio **Data profile** tab (supports `--acts none`) | [Data Profiling](https://docs.cloud.google.com/knowledge-catalog/docs/data-profiling-overview) |
+| `--with-data-insights` | Opt-in Dataset + Table Data Insights across all `showcase_tables` | Publishes + labels BigQuery Studio **Insights** tabs (global Gemini outside US/EU today) | [Data Insights](https://docs.cloud.google.com/bigquery/docs/data-insights) |
 | `--with-bq-ca` | Check/enable BigQuery Conversational Analytics API in preflight (used via Console) | Uses global processing outside US/EU today | [Conversational Analytics](https://docs.cloud.google.com/bigquery/docs/conversational-analytics) |
 | `--with-reservation` / `--with-colab-runtime` | Opt-in `0->50` Enterprise slots / Colab runtime template | Auto-scales to `0`; 1:1 deleted by `down` | — |
 

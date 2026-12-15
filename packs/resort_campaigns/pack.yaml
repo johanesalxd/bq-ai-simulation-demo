@@ -108,3 +108,14 @@ acts:
   - { id: "06b_search", file: "06b_semantic_search.sql" }
   - { id: "07_multimodal", file: "07_multimodal_docs.sql" }
   - { id: "08_geospatial", file: "08_geospatial.sql" }
+
+showcase_tables:
+  - act1_baseline_forecast
+  - act1_anomalies
+  - act2_scenario_roi
+  - act3_proposal_predictions
+  - act4_insights
+  - act5_voc_enriched
+  - act5_complaint_actions
+  - act7_doc_risks
+  - act8_precinct_geo_summary

@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import google.auth
 import pyarrow.parquet as pq
 import yaml
 from google.api_core import exceptions as gexc
+from google.auth.transport.requests import Request as AuthRequest
 from google.cloud import bigquery, bigquery_connection_v1, storage
 
 from bqsim.config import (
@@ -877,69 +882,207 @@ def _wait_or_backfill_embeddings(bq: bigquery.Client, cfg: DemoConfig) -> dict[s
     return {"mode": mode, "ready": ready, "total": total}
 
 
-def _run_knowledge_catalog_scans(cfg: DemoConfig) -> list[str]:
-    """Create & trigger Knowledge Catalog Profiling (SG GA) and optional Data Insights."""
-    created: list[str] = []
-    scan_prefix = _resource_slug(cfg)[:48].rstrip("-")
-    res_uri = (
-        f"//bigquery.googleapis.com/projects/{cfg.project_id}"
-        f"/datasets/{cfg.dataset_id}/tables/act2_scenario_roi"
+def _make_scan_id(scan_prefix: str, kind: str, target: str) -> str:
+    """Build a valid <=63-char Dataplex DataScan ID starting with scan_prefix."""
+    slug = target.replace("_", "-").lower().strip("-")
+    raw = f"{scan_prefix}-{kind}-{slug}"
+    if len(raw) <= 63:
+        return raw.rstrip("-")
+    digest = hashlib.sha1(f"{kind}:{target}".encode()).hexdigest()[:6]
+    head = raw[: 63 - 7].rstrip("-")
+    return f"{head}-{digest}"
+
+
+def _dataplex_token() -> str:
+    creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+    creds.refresh(AuthRequest())
+    if not creds.token:
+        raise RuntimeError("Failed to obtain Google Cloud access token for Dataplex API")
+    return str(creds.token)
+
+
+def _dataplex_req(
+    token: str,
+    project_id: str,
+    method: str,
+    url: str,
+    body: dict[str, Any] | None = None,
+) -> tuple[int, dict[str, Any]]:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "x-goog-user-project": project_id,
+        },
     )
-    targets: list[tuple[str, str]] = []
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, (json.loads(raw) if raw.strip() else {})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8")
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            parsed = {"raw": raw}
+        return exc.code, parsed
+
+
+def _wait_dataplex_lro(
+    token: str, project_id: str, op_name: str, *, timeout_sec: int = 300
+) -> bool:
+    deadline = time.monotonic() + timeout_sec
+    url = f"https://dataplex.googleapis.com/v1/{op_name}"
+    while time.monotonic() < deadline:
+        code, resp = _dataplex_req(token, project_id, "GET", url)
+        if code != 200:
+            return False
+        if resp.get("done"):
+            return "error" not in resp
+        time.sleep(3)
+    return False
+
+
+def _attach_bq_publish_labels(
+    bq: bigquery.Client,
+    cfg: DemoConfig,
+    *,
+    label_prefix: str,
+    scan_id: str,
+    table_id: str | None = None,
+) -> None:
+    """Attach dataplex-*-published-* labels so BigQuery Studio UI tabs render scan outputs."""
+    pub = {
+        f"{label_prefix}-scan": scan_id,
+        f"{label_prefix}-project": cfg.project_id,
+        f"{label_prefix}-location": cfg.region,
+    }
+    if table_id:
+        ref = f"{cfg.project_id}.{cfg.dataset_id}.{table_id}"
+        tbl = bq.get_table(ref)
+        tbl.labels = {**(tbl.labels or {}), **pub}
+        bq.update_table(tbl, ["labels"])
+    else:
+        ref = f"{cfg.project_id}.{cfg.dataset_id}"
+        ds = bq.get_dataset(ref)
+        ds.labels = {**(ds.labels or {}), **pub}
+        bq.update_dataset(ds, ["labels"])
+
+
+def _run_knowledge_catalog_scans(
+    bq: bigquery.Client,
+    cfg: DemoConfig,
+    showcase_tables: list[str],
+) -> list[str]:
+    """Create, catalog-publish, label, and trigger Data Profile & optional Data Insights scans."""
+    token = _dataplex_token()
+    scan_prefix = _resource_slug(cfg)[:48].rstrip("-")
+    base = f"https://dataplex.googleapis.com/v1/projects/{cfg.project_id}/locations/{cfg.region}"
+    ds_uri = f"//bigquery.googleapis.com/projects/{cfg.project_id}/datasets/{cfg.dataset_id}"
+
+    jobs: list[tuple[str, str, str, str | None, dict[str, Any]]] = []
     if cfg.with_knowledge_catalog:
-        targets.append(("data-profile", f"{scan_prefix}-profile-roi"))
+        for tbl in showcase_tables:
+            sid = _make_scan_id(scan_prefix, "dp", tbl)
+            jobs.append(
+                (
+                    sid,
+                    "dataProfileSpec",
+                    "dataplex-dp-published",
+                    tbl,
+                    {
+                        "displayName": f"Data Profile: {tbl}",
+                        "labels": dict(cfg.labels),
+                        "data": {"resource": f"{ds_uri}/tables/{tbl}"},
+                        "executionSpec": {"trigger": {"onDemand": {}}},
+                        "dataProfileSpec": {"catalogPublishingEnabled": True},
+                    },
+                )
+            )
     if cfg.with_data_insights:
         # Note: BigQuery Data Insights uses global Gemini processing outside US/EU today
-        targets.append(("data-documentation", f"{scan_prefix}-insights-roi"))
-
-    for scan_type, scan_id in targets:
-        print(f"[run] Creating/running Knowledge Catalog scan: {scan_id}")
-        create_res = run_cmd(
-            [
-                "gcloud",
-                "dataplex",
-                "datascans",
-                "create",
-                scan_type,
-                scan_id,
-                f"--location={cfg.region}",
-                f"--project={cfg.project_id}",
-                f"--data-source-resource={res_uri}",
-                f"--labels={DEMO_LABEL_KEY}={DEMO_LABEL_VAL}",
-                "--quiet",
-            ],
-            check=False,
+        ds_sid = _make_scan_id(scan_prefix, "di", "dataset")
+        jobs.append(
+            (
+                ds_sid,
+                "dataDocumentationSpec",
+                "dataplex-data-documentation-published",
+                None,
+                {
+                    "displayName": f"Dataset Insights: {cfg.dataset_id}",
+                    "labels": dict(cfg.labels),
+                    "data": {"resource": ds_uri},
+                    "executionSpec": {"trigger": {"onDemand": {}}},
+                    "dataDocumentationSpec": {"catalogPublishingEnabled": True},
+                },
+            )
         )
-        if create_res.returncode != 0:
-            err = (create_res.stderr or create_res.stdout or "").strip()
-            if "already exists" not in err.lower():
-                print(
-                    f"[run] Warning: datascans create {scan_id} failed "
-                    f"(rc={create_res.returncode}): {err}",
-                    file=sys.stderr,
+        for tbl in showcase_tables:
+            sid = _make_scan_id(scan_prefix, "di", tbl)
+            jobs.append(
+                (
+                    sid,
+                    "dataDocumentationSpec",
+                    "dataplex-data-documentation-published",
+                    tbl,
+                    {
+                        "displayName": f"Table Insights: {tbl}",
+                        "labels": dict(cfg.labels),
+                        "data": {"resource": f"{ds_uri}/tables/{tbl}"},
+                        "executionSpec": {"trigger": {"onDemand": {}}},
+                        "dataDocumentationSpec": {"catalogPublishingEnabled": True},
+                    },
                 )
-                continue
-        run_res = run_cmd(
-            [
-                "gcloud",
-                "dataplex",
-                "datascans",
-                "run",
-                scan_id,
-                f"--location={cfg.region}",
-                f"--project={cfg.project_id}",
-                "--quiet",
-            ],
-            check=False,
+            )
+
+    # Submit all creates/patches up front so Dataplex LROs execute concurrently
+    pending_ops: list[tuple[str, str, str | None, str | None]] = []
+    for sid, spec_key, lbl_prefix, tbl, payload in jobs:
+        print(f"[run] Ensuring catalog-published scan: {sid}")
+        code, resp = _dataplex_req(
+            token, cfg.project_id, "POST", f"{base}/dataScans?dataScanId={sid}", payload
         )
-        if run_res.returncode != 0:
-            err = (run_res.stderr or run_res.stdout or "").strip()
+        if code == 409:
+            code, resp = _dataplex_req(
+                token,
+                cfg.project_id,
+                "PATCH",
+                f"{base}/dataScans/{sid}?updateMask=displayName,labels,{spec_key}",
+                payload,
+            )
+        if code not in (200, 201):
             print(
-                f"[run] Warning: datascans run {scan_id} failed (rc={run_res.returncode}): {err}",
+                f"[run] Warning: datascan {sid} create/patch failed (HTTP {code}): {resp}",
                 file=sys.stderr,
             )
             continue
-        created.append(scan_id)
+        op_name = (
+            resp.get("name")
+            if "/operations/" in str(resp.get("name", "")) and not resp.get("done", False)
+            else None
+        )
+        pending_ops.append((sid, lbl_prefix, tbl, op_name))
+
+    created: list[str] = []
+    for sid, lbl_prefix, tbl, op_name in pending_ops:
+        if op_name and not _wait_dataplex_lro(token, cfg.project_id, op_name):
+            print(f"[run] Warning: datascan {sid} LRO failed/timed out", file=sys.stderr)
+            continue
+        _attach_bq_publish_labels(bq, cfg, label_prefix=lbl_prefix, scan_id=sid, table_id=tbl)
+        rcode, rresp = _dataplex_req(
+            token, cfg.project_id, "POST", f"{base}/dataScans/{sid}:run", {}
+        )
+        if rcode != 200:
+            print(
+                f"[run] Warning: datascan {sid}:run failed (HTTP {rcode}): {rresp}",
+                file=sys.stderr,
+            )
+            continue
+        created.append(sid)
     return created
 
 
@@ -999,19 +1142,21 @@ def cmd_run(
     bq = _bq_client(cfg)
     executed: list[dict[str, Any]] = []
 
+    selected = set(acts) if acts is not None else None
+    skip_sql = selected == {"none"} or selected == set()
+
     # Engine setup (remote model for AI.GENERATE_TABLE)
     engine_sql = render_sql(
         (cfg.repo_root / "sql" / "engine" / "00_engine_setup.sql").read_text(encoding="utf-8"),
         variables,
     )
-    if not dry_run:
+    if not dry_run and not skip_sql:
         _run_bq_script(bq, cfg, engine_sql, act_id="engine_setup")
 
-    selected = set(acts) if acts else None
     embed_info: dict[str, Any] | None = None
     for act in manifest.get("acts", []):
         aid = act["id"]
-        if selected is not None and aid not in selected:
+        if skip_sql or (selected is not None and aid not in selected):
             continue
         sql_path = pack_dir / "sql" / act["file"]
         sql = render_sql(sql_path.read_text(encoding="utf-8"), variables)
@@ -1033,8 +1178,9 @@ def cmd_run(
             executed.append({"act": aid, "dry_run": True})
 
     scans = []
+    showcase_tables = list(manifest.get("showcase_tables") or ["act2_scenario_roi"])
     if not dry_run and (cfg.with_knowledge_catalog or cfg.with_data_insights):
-        scans = _run_knowledge_catalog_scans(cfg)
+        scans = _run_knowledge_catalog_scans(bq, cfg, showcase_tables)
 
     return {
         "ok": True,

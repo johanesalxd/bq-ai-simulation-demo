@@ -689,7 +689,6 @@ def test_ops_prefix_scoping_and_cleanup_filters() -> None:
     with patch("bqsim.ops.run_cmd", side_effect=fake_run_cmd):
         by_kind["kc_datascans"].delete()
         by_kind["colab_runtime"].delete()
-        kc_created = _run_knowledge_catalog_scans(cfg)
 
     ds_deletes = [c for c in deleted_cmds if c[:4] == ["gcloud", "dataplex", "datascans", "delete"]]
     assert len(ds_deletes) == 1
@@ -699,12 +698,6 @@ def test_ops_prefix_scoping_and_cleanup_filters() -> None:
         c for c in deleted_cmds if c[:4] == ["gcloud", "colab", "runtime-templates", "delete"]
     ]
     assert [c[4] for c in rt_deletes] == ["rt-1", "rt-2"]
-    assert kc_created == [
-        "team-a-resort-campaigns-profile-roi",
-        "team-a-resort-campaigns-insights-roi",
-    ]
-    ds_runs = [c for c in deleted_cmds if c[:4] == ["gcloud", "dataplex", "datascans", "run"]]
-    assert [c[4] for c in ds_runs] == kc_created
 
 
 def test_ops_up_dry_run_validates_headers_and_views(
@@ -861,3 +854,55 @@ def test_extra_regressor_reaches_act00_and_act02(tmp_path: Path) -> None:
     assert "CAST(0 AS INT64) AS xreg_school_holiday" in rest
     explain_part = rest.split("ML.EXPLAIN_FORECAST", 1)[1]
     assert "xreg_school_holiday" in explain_part
+
+
+def test_knowledge_catalog_publishes_and_labels_ui() -> None:
+    cfg = DemoConfig(
+        project_id="valid-proj-123",
+        with_knowledge_catalog=True,
+        with_data_insights=True,
+    )
+    mock_bq = MagicMock()
+    ds_obj = SimpleNamespace(labels={"demo": "bq-ai-simulation"})
+    tbl_obj = SimpleNamespace(labels={})
+    mock_bq.get_dataset.return_value = ds_obj
+    mock_bq.get_table.return_value = tbl_obj
+
+    calls: list[tuple[str, str, dict | None]] = []
+
+    def _fake_req(_tok: str, _proj: str, method: str, url: str, body: dict | None = None):
+        calls.append((method, url, body))
+        # Simulate 409 on first profile POST to exercise idempotent PATCH
+        if method == "POST" and "dataScanId=" in url and "-dp-" in url:
+            return 409, {"error": "ALREADY_EXISTS"}
+        if method in ("POST", "PATCH") and ":run" not in url:
+            op_name = "projects/valid-proj-123/locations/asia-southeast1/operations/op1"
+            return 200, {"name": op_name}
+        return 200, {"done": True}
+
+    with (
+        patch("bqsim.ops._dataplex_token", return_value="fake-tok"),
+        patch("bqsim.ops._dataplex_req", side_effect=_fake_req),
+        patch("bqsim.ops._wait_dataplex_lro", return_value=True) as mock_wait,
+    ):
+        created = _run_knowledge_catalog_scans(mock_bq, cfg, ["act2_scenario_roi"])
+
+    # 1 profile + 1 dataset insights + 1 table insights = 3 scans
+    assert len(created) == 3
+    assert mock_wait.call_count == 3
+    assert all(s.startswith("bqsim-resort-campaigns-") for s in created)
+    assert any(m == "PATCH" and "-dp-act2-scenario-roi" in u for m, u, _ in calls)
+    # All specs enable catalogPublishingEnabled for BigQuery Studio UI tabs
+    spec_bodies = [b for m, u, b in calls if m in ("POST", "PATCH") and b]
+    assert any(
+        b.get("dataProfileSpec", {}).get("catalogPublishingEnabled") is True
+        for b in spec_bodies
+    )
+    assert any(
+        b.get("dataDocumentationSpec", {}).get("catalogPublishingEnabled") is True
+        for b in spec_bodies
+    )
+    # Dataset & table carry BigQuery Studio UI publishing labels
+    assert ds_obj.labels["dataplex-data-documentation-published-project"] == "valid-proj-123"
+    assert tbl_obj.labels["dataplex-dp-published-location"] == "asia-southeast1"
+    assert tbl_obj.labels["dataplex-data-documentation-published-location"] == "asia-southeast1"
