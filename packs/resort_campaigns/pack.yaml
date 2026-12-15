@@ -1,0 +1,110 @@
+pack: resort_campaigns
+status: ready
+description: Anonymized destination campaign ROI simulation, guest VoC, multimodal PDFs, and precinct geospatial demo (Coralis Island Resort).
+holiday_region: SG
+forecast_horizon_days: 31
+
+contracts:
+  precincts_geo:
+    required:
+      precinct_id: STRING
+      precinct_name: STRING
+      centroid: GEOGRAPHY
+    optional:
+      precinct_type: { type: STRING, default: "other" }
+      boundary: { type: GEOGRAPHY, default_sql: "ST_BUFFER(centroid, 300)" }
+      entry_point: { type: GEOGRAPHY, default_sql: "centroid" }
+      capacity_daily: { type: INT64, default: null }
+    derived:
+      area_sqm: "ST_AREA(boundary)"
+
+  campaigns:
+    required:
+      campaign_id: STRING
+      campaign_name: STRING
+      partner_name: STRING
+      partner_tier: STRING
+      precinct_id: STRING
+      start_date: DATE
+      end_date: DATE
+      marketing_budget_sgd: NUMERIC
+      status: STRING
+    optional:
+      campaign_type: { type: STRING, default: "paid_partnership" }
+      channel: { type: STRING, default: "direct" }
+      origin_market: { type: STRING, default: "OTHER" }
+      partner_fee_sgd: { type: NUMERIC, default: 0 }
+      production_cost_sgd: { type: NUMERIC, default: 0 }
+      promo_discount_pct: { type: FLOAT64, default: 0.0 }
+      is_flagship_event: { type: BOOL, default: false }
+      target_visitors: { type: INT64, default: null }
+      roi_actual: { type: FLOAT64, default: null }
+    derived:
+      partner_tier_index: >
+        CASE UPPER(partner_tier)
+          WHEN 'PLATINUM' THEN 4 WHEN 'GOLD' THEN 3
+          WHEN 'SILVER' THEN 2 WHEN 'COMMUNITY' THEN 1 ELSE 0
+        END
+      duration_days: "GREATEST(DATE_DIFF(end_date, start_date, DAY) + 1, 1)"
+      start_month: "EXTRACT(MONTH FROM start_date)"
+
+  daily_performance:
+    required:
+      date: DATE
+      precinct_id: STRING
+      visitors: INT64
+      revenue_sgd: NUMERIC
+    optional:
+      origin_market: { type: STRING, default: "ALL" }
+      channel: { type: STRING, default: "ALL" }
+      partner_tier: { type: STRING, default: "NONE" }
+      campaign_id: { type: STRING, default: null }
+      marketing_spend_sgd: { type: NUMERIC, default: 0 }
+      promo_discount_pct: { type: FLOAT64, default: 0.0 }
+      is_flagship_event: { type: BOOL, default: false }
+      rain_index: { type: FLOAT64, default: 0.3 }
+    derived:
+      partner_tier_index: >
+        CASE UPPER(partner_tier)
+          WHEN 'PLATINUM' THEN 4 WHEN 'GOLD' THEN 3
+          WHEN 'SILVER' THEN 2 WHEN 'COMMUNITY' THEN 1 ELSE 0
+        END
+
+  customer_feedback:
+    required:
+      feedback_id: STRING
+      source: STRING
+      created_at: TIMESTAMP
+      feedback_text: STRING
+    optional:
+      precinct_id: { type: STRING, default: null }
+      campaign_id: { type: STRING, default: null }
+      origin_market: { type: STRING, default: "OTHER" }
+      language: { type: STRING, default: "und" }
+      rating: { type: INT64, default: null }
+      location: { type: GEOGRAPHY, default: null }
+    derived: {}
+
+  campaign_docs:
+    required:
+      doc_id: STRING
+      file_name: STRING
+    optional:
+      campaign_id: { type: STRING, default: null }
+      doc_type: { type: STRING, default: "proposal" }
+      language: { type: STRING, default: "en" }
+    derived:
+      gcs_uri: "CONCAT('gs://{{bucket}}/{{pack}}/docs/', file_name)"
+      doc_ref: "OBJ.FETCH_METADATA(OBJ.MAKE_REF(CONCAT('gs://{{bucket}}/{{pack}}/docs/', file_name), '{{connection_ref}}'))"
+
+acts:
+  - { id: "00_setup", file: "00_setup.sql" }
+  - { id: "01_forecast", file: "01_forecast_anomaly.sql" }
+  - { id: "02_whatif", file: "02_whatif_simulation.sql" }
+  - { id: "03_proposal_roi", file: "03_proposal_roi_explain.sql" }
+  - { id: "04_contribution", file: "04_contribution_analysis.sql" }
+  - { id: "05_voc", file: "05_voc_enrichment.sql" }
+  - { id: "06_embeddings", file: "06_embeddings.sql", hook: "wait_embeddings" }
+  - { id: "06b_search", file: "06b_semantic_search.sql" }
+  - { id: "07_multimodal", file: "07_multimodal_docs.sql" }
+  - { id: "08_geospatial", file: "08_geospatial.sql" }

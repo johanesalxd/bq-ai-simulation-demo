@@ -1,0 +1,74 @@
+schema_map_version: 1
+pack: resort_campaigns
+entities:
+  precincts_geo:
+    source: { path: "precincts_geo.csv", format: csv }
+    columns:
+      precinct_id: { from: "precinct_id", transform: [trim, upper] }
+      precinct_name: { from: "precinct_name", transform: [trim] }
+      precinct_type: { from: "precinct_type", transform: [trim, lower] }
+      centroid: { geo_from: { lat: "centroid_lat", lon: "centroid_lon" } }
+      entry_point: { geo_from: { lat: "entry_lat", lon: "entry_lon" } }
+      boundary: { geo_from: { wkt: "boundary_wkt" } }
+      capacity_daily: { from: "capacity_daily" }
+
+  campaigns:
+    source: { path: "campaigns.csv", format: csv }
+    columns:
+      campaign_id: { from: "campaign_id", transform: [trim, upper] }
+      campaign_name: { from: "campaign_name", transform: [trim] }
+      partner_name: { from: "partner_name", transform: [trim] }
+      partner_tier: { from: "partner_tier", transform: [trim, upper] }
+      campaign_type: { from: "campaign_type", transform: [trim, lower] }
+      precinct_id: { from: "precinct_id", transform: [trim, upper] }
+      origin_market: { from: "origin_market", transform: [trim, upper] }
+      channel: { from: "channel", transform: [trim, lower] }
+      start_date: { from: "start_date" }
+      end_date: { from: "end_date" }
+      marketing_budget_sgd: { from: "marketing_budget_sgd" }
+      partner_fee_sgd: { from: "partner_fee_sgd" }
+      production_cost_sgd: { from: "production_cost_sgd" }
+      promo_discount_pct: { from: "promo_discount_pct" }
+      is_flagship_event: { from: "is_flagship_event" }
+      target_visitors: { from: "target_visitors" }
+      roi_actual: { from: "roi_actual" }
+      status: { from: "status", transform: [trim, lower] }
+
+  daily_performance:
+    source: { path: "daily_performance.csv", format: csv }
+    columns:
+      date: { from: "date" }
+      precinct_id: { from: "precinct_id", transform: [trim, upper] }
+      origin_market: { from: "origin_market", transform: [trim, upper] }
+      channel: { from: "channel", transform: [trim, lower] }
+      campaign_id: { from: "campaign_id", transform: [trim, upper] }
+      partner_tier: { from: "partner_tier", transform: [trim, upper] }
+      visitors: { from: "visitors" }
+      revenue_sgd: { from: "revenue_sgd" }
+      marketing_spend_sgd: { from: "marketing_spend_sgd" }
+      promo_discount_pct: { from: "promo_discount_pct" }
+      is_flagship_event: { from: "is_flagship_event" }
+      rain_index: { from: "rain_index" }
+
+  customer_feedback:
+    source: { path: "customer_feedback.csv", format: csv, csv: { allow_quoted_newlines: true } }
+    columns:
+      feedback_id: { from: "feedback_id", transform: [trim, upper] }
+      source: { from: "source", transform: [trim, lower] }
+      created_at: { from: "created_at" }
+      precinct_id: { from: "precinct_id", transform: [trim, upper] }
+      campaign_id: { from: "campaign_id", transform: [trim, upper] }
+      origin_market: { from: "origin_market", transform: [trim, upper] }
+      language: { from: "language", transform: [trim, lower] }
+      rating: { from: "rating" }
+      feedback_text: { from: "feedback_text" }
+      location: { geo_from: { lat: "lat", lon: "lon" } }
+
+  campaign_docs:
+    source: { path: "campaign_docs.csv", format: csv }
+    columns:
+      doc_id: { from: "doc_id", transform: [trim, upper] }
+      campaign_id: { from: "campaign_id", transform: [trim, upper] }
+      doc_type: { from: "doc_type", transform: [trim, lower] }
+      language: { from: "language", transform: [trim, lower] }
+      file_name: { from: "file_name", transform: [trim] }

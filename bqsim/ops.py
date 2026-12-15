@@ -1,0 +1,1098 @@
+"""1:1 Resource Inventory and turnkey GCP lifecycle (preflight, up, run, verify, down)."""
+
+from __future__ import annotations
+
+import csv
+import json
+import sys
+import tempfile
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pyarrow.parquet as pq
+import yaml
+from google.api_core import exceptions as gexc
+from google.cloud import bigquery, bigquery_connection_v1, storage
+
+from bqsim.config import (
+    DEMO_LABEL_KEY,
+    DEMO_LABEL_VAL,
+    DemoConfig,
+    check_model_allowed,
+    parse_gcloud_json,
+    parse_gcloud_value,
+    run_cmd,
+    sanitize_header,
+    sql_literal,
+    strip_mtls_noise,
+    validate_ident,
+)
+from bqsim.schema_map import (
+    SchemaMap,
+    generate_staging_view_sql,
+    load_schema_map,
+    render_sql,
+    resolve_safe_data_path,
+)
+
+
+@dataclass(frozen=True)
+class ResourceSpec:
+    kind: str
+    name: str
+    enabled: bool
+    create: Callable[[], None]
+    delete: Callable[[], None]
+    exists: Callable[[], bool]
+
+
+def _get_project_number(project_id: str) -> str:
+    res = run_cmd(["gcloud", "projects", "describe", project_id, "--format=value(projectNumber)"])
+    num = parse_gcloud_value(res.stdout)
+    if not num.isdigit():
+        raise RuntimeError(f"Could not resolve numeric projectNumber for {project_id!r}: {num!r}")
+    return num
+
+
+def _bq_client(cfg: DemoConfig) -> bigquery.Client:
+    return bigquery.Client(project=cfg.project_id, location=cfg.region)
+
+
+def _gcs_client(cfg: DemoConfig) -> storage.Client:
+    return storage.Client(project=cfg.project_id)
+
+
+def _conn_client() -> bigquery_connection_v1.ConnectionServiceClient:
+    return bigquery_connection_v1.ConnectionServiceClient()
+
+
+def _conn_resource_name(cfg: DemoConfig) -> str:
+    return f"projects/{cfg.project_id}/locations/{cfg.region}/connections/{cfg.connection_id}"
+
+
+def _run_bq_script(
+    client: bigquery.Client,
+    cfg: DemoConfig,
+    sql: str,
+    *,
+    act_id: str,
+    dry_run: bool = False,
+) -> bigquery.QueryJob:
+    check_model_allowed(sql)
+    job_cfg = bigquery.QueryJobConfig(
+        dry_run=dry_run,
+        use_legacy_sql=False,
+        maximum_bytes_billed=cfg.max_bytes_billed,
+        labels={**cfg.labels, "act": act_id.replace("_", "-")[:63]},
+    )
+    job = client.query(sql, job_config=job_cfg, location=cfg.region)
+    if not dry_run:
+        job.result()
+    return job
+
+
+def load_pack_manifest(repo_root: Path, pack_name: str) -> tuple[Path, dict[str, Any]]:
+    pack_dir = repo_root / "packs" / pack_name
+    manifest_path = pack_dir / "pack.yaml"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Pack manifest not found: {manifest_path}")
+    manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("status") == "stub":
+        raise ValueError(
+            f"Pack {pack_name!r} is a stub ({manifest.get('description', '')}). "
+            f"See {pack_dir / 'README.md'} to implement it."
+        )
+    return pack_dir, manifest
+
+
+def _resource_slug(cfg: DemoConfig) -> str:
+    prefix = cfg.dataset_prefix.replace("_", "-").strip("-") or "bqsim"
+    pack = cfg.pack.replace("_", "-").strip("-")
+    return f"{prefix}-{pack}"
+
+
+def build_inventory(
+    cfg: DemoConfig, *, project_number: str, dry_run: bool = False
+) -> list[ResourceSpec]:
+    """Single source of truth for 1:1 up / down / verify --zero-cost parity."""
+    bq = _bq_client(cfg)
+    gcs = _gcs_client(cfg)
+    conn_cli = _conn_client()
+    bucket_name = cfg.bucket_name(project_number)
+    dataset_ref = f"{cfg.project_id}.{cfg.dataset_id}"
+    conn_path = _conn_resource_name(cfg)
+    slug = _resource_slug(cfg)
+    res_name = f"{slug}-cap"[:63].rstrip("-")
+    rt_name = f"{slug}-runtime"[:63].rstrip("-")
+    scan_prefix = slug[:48].rstrip("-")
+
+    def _get_conn_sa() -> str | None:
+        try:
+            c = conn_cli.get_connection(name=conn_path)
+            return c.cloud_resource.service_account_id or None
+        except gexc.NotFound:
+            return None
+
+    def _create_bucket() -> None:
+        if dry_run:
+            return
+        try:
+            b = gcs.get_bucket(bucket_name)
+            if str(b.project_number) != str(project_number):
+                raise RuntimeError(
+                    f"Bucket {bucket_name} belongs to project {b.project_number}, "
+                    f"expected {project_number}"
+                )
+            if b.location.lower() != cfg.region.lower():
+                raise RuntimeError(f"Bucket {bucket_name} in {b.location}, expected {cfg.region}")
+            if (b.labels or {}).get(DEMO_LABEL_KEY) != DEMO_LABEL_VAL:
+                raise RuntimeError(
+                    f"Refusing to adopt existing bucket {bucket_name}: "
+                    f"missing label {DEMO_LABEL_KEY}={DEMO_LABEL_VAL}"
+                )
+            return
+        except gexc.NotFound:
+            pass
+        b = storage.Bucket(gcs, name=bucket_name)
+        b.location = cfg.region
+        b.iam_configuration.uniform_bucket_level_access_enabled = True
+        b.labels = dict(cfg.labels)
+        gcs.create_bucket(b, project=cfg.project_id, location=cfg.region)
+
+    def _delete_bucket() -> None:
+        if dry_run:
+            return
+        try:
+            b = gcs.get_bucket(bucket_name)
+        except gexc.NotFound:
+            return
+        if str(b.project_number) != str(project_number):
+            raise RuntimeError(
+                f"Refusing to delete bucket {bucket_name}: owned by {b.project_number}"
+            )
+        if (b.labels or {}).get(DEMO_LABEL_KEY) != DEMO_LABEL_VAL:
+            raise RuntimeError(
+                f"Refusing to delete bucket {bucket_name}: missing {DEMO_LABEL_KEY} label"
+            )
+        for blob in gcs.list_blobs(bucket_name):
+            blob.delete()
+        b.delete()
+
+    def _bucket_exists() -> bool:
+        try:
+            gcs.get_bucket(bucket_name)
+            return True
+        except gexc.NotFound:
+            return False
+
+    def _create_dataset() -> None:
+        if dry_run:
+            return
+        try:
+            existing = bq.get_dataset(dataset_ref)
+        except gexc.NotFound:
+            ds = bigquery.Dataset(dataset_ref)
+            ds.location = cfg.region
+            ds.labels = dict(cfg.labels)
+            bq.create_dataset(ds)
+            return
+        if (existing.labels or {}).get(DEMO_LABEL_KEY) != DEMO_LABEL_VAL:
+            raise RuntimeError(
+                f"Refusing to adopt or label existing non-demo dataset {dataset_ref}: "
+                f"missing {DEMO_LABEL_KEY}={DEMO_LABEL_VAL} label"
+            )
+        if (existing.location or "").lower() != cfg.region.lower():
+            raise RuntimeError(
+                f"Dataset {dataset_ref} in {existing.location}, expected {cfg.region}"
+            )
+
+    def _delete_dataset() -> None:
+        if dry_run:
+            return
+        try:
+            ds = bq.get_dataset(dataset_ref)
+        except gexc.NotFound:
+            return
+        if (ds.labels or {}).get(DEMO_LABEL_KEY) != DEMO_LABEL_VAL:
+            raise RuntimeError(
+                f"Refusing to delete dataset {dataset_ref}: missing {DEMO_LABEL_KEY} label"
+            )
+        bq.delete_dataset(dataset_ref, delete_contents=True, not_found_ok=True)
+
+    def _dataset_exists() -> bool:
+        try:
+            bq.get_dataset(dataset_ref)
+            return True
+        except gexc.NotFound:
+            return False
+
+    def _create_connection() -> None:
+        if dry_run:
+            return
+        if _get_conn_sa() is not None:
+            return
+        parent = f"projects/{cfg.project_id}/locations/{cfg.region}"
+        conn = bigquery_connection_v1.Connection(
+            cloud_resource=bigquery_connection_v1.CloudResourceProperties()
+        )
+        conn_cli.create_connection(parent=parent, connection_id=cfg.connection_id, connection=conn)
+
+    def _delete_connection() -> None:
+        if dry_run:
+            return
+        try:
+            conn_cli.delete_connection(name=conn_path)
+        except gexc.NotFound:
+            return
+
+    def _conn_exists() -> bool:
+        return _get_conn_sa() is not None
+
+    def _grant_conn_iam() -> None:
+        if dry_run:
+            return
+        sa = _get_conn_sa()
+        if not sa:
+            raise RuntimeError(f"Connection {conn_path} has no service account")
+        member = f"serviceAccount:{sa}"
+        for role in ("roles/aiplatform.user", "roles/storage.objectViewer"):
+            # Newly created bqcx-* SAs take a few seconds to become visible to IAM
+            deadline = time.monotonic() + 45
+            while True:
+                res = run_cmd(
+                    [
+                        "gcloud",
+                        "projects",
+                        "add-iam-policy-binding",
+                        cfg.project_id,
+                        f"--member={member}",
+                        f"--role={role}",
+                        "--condition=None",
+                        "--quiet",
+                    ],
+                    check=False,
+                )
+                if res.returncode == 0:
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"IAM grant {role} for {member} failed:\n{res.stderr}")
+                time.sleep(3)
+
+    def _revoke_conn_iam() -> None:
+        if dry_run:
+            return
+        sa = _get_conn_sa()
+        if not sa:
+            return
+        member = f"serviceAccount:{sa}"
+        for role in ("roles/aiplatform.user", "roles/storage.objectViewer"):
+            run_cmd(
+                [
+                    "gcloud",
+                    "projects",
+                    "remove-iam-policy-binding",
+                    cfg.project_id,
+                    f"--member={member}",
+                    f"--role={role}",
+                    "--all",
+                    "--quiet",
+                ],
+                check=False,
+            )
+
+    def _conn_iam_exists() -> bool:
+        sa = _get_conn_sa()
+        if not sa:
+            return False
+        res = run_cmd(
+            ["gcloud", "projects", "get-iam-policy", cfg.project_id, "--format=json"],
+            check=False,
+        )
+        if res.returncode != 0:
+            return False
+        policy = parse_gcloud_json(res.stdout)
+        member = f"serviceAccount:{sa}"
+        return any(
+            member in b.get("members", [])
+            for b in policy.get("bindings", [])
+            if b.get("role") in ("roles/aiplatform.user", "roles/storage.objectViewer")
+        )
+
+    def _create_reservation() -> None:
+        if dry_run:
+            return
+        run_cmd(
+            [
+                "bq",
+                "mk",
+                "--reservation",
+                f"--project_id={cfg.project_id}",
+                f"--location={cfg.region}",
+                "--edition=ENTERPRISE",
+                "--slots=0",
+                "--autoscale_max_slots=50",
+                res_name,
+            ],
+            check=False,
+        )
+        run_cmd(
+            [
+                "bq",
+                "mk",
+                "--reservation_assignment",
+                f"--project_id={cfg.project_id}",
+                f"--location={cfg.region}",
+                f"--reservation_id={cfg.project_id}:{cfg.region}.{res_name}",
+                "--job_type=QUERY",
+                f"--assignee_id={cfg.project_id}",
+                "--assignee_type=PROJECT",
+            ],
+            check=False,
+        )
+
+    def _delete_reservation() -> None:
+        if dry_run:
+            return
+        res = run_cmd(
+            [
+                "bq",
+                "ls",
+                "--reservation_assignment",
+                f"--project_id={cfg.project_id}",
+                f"--location={cfg.region}",
+                "--format=json",
+            ],
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            for a in parse_gcloud_json(res.stdout) or []:
+                if f"reservations/{res_name}" in str(a.get("name", "")):
+                    run_cmd(
+                        [
+                            "bq",
+                            "rm",
+                            "--reservation_assignment",
+                            f"--project_id={cfg.project_id}",
+                            f"--location={cfg.region}",
+                            a["name"],
+                        ],
+                        check=False,
+                    )
+        run_cmd(
+            [
+                "bq",
+                "rm",
+                "--reservation",
+                f"--project_id={cfg.project_id}",
+                f"--location={cfg.region}",
+                res_name,
+            ],
+            check=False,
+        )
+
+    def _reservation_exists() -> bool:
+        res = run_cmd(
+            [
+                "bq",
+                "show",
+                "--reservation",
+                f"--project_id={cfg.project_id}",
+                f"--location={cfg.region}",
+                res_name,
+            ],
+            check=False,
+        )
+        return res.returncode == 0
+
+    def _create_colab_rt() -> None:
+        if dry_run or _colab_rt_exists():
+            return
+        # shortcut: uses gcloud colab CLI; upgrade to REST if custom private subnet is needed
+        run_cmd(
+            [
+                "gcloud",
+                "colab",
+                "runtime-templates",
+                "create",
+                f"--display-name={rt_name}",
+                f"--region={cfg.region}",
+                f"--project={cfg.project_id}",
+                "--idle-shutdown-timeout=3600s",
+                f"--labels={DEMO_LABEL_KEY}={DEMO_LABEL_VAL}",
+                "--quiet",
+            ],
+            check=False,
+        )
+
+    def _delete_colab_rt() -> None:
+        if dry_run:
+            return
+        res = run_cmd(
+            [
+                "gcloud",
+                "colab",
+                "runtime-templates",
+                "list",
+                f"--region={cfg.region}",
+                f"--project={cfg.project_id}",
+                f"--filter=displayName={rt_name}",
+                "--format=value(name)",
+            ],
+            check=False,
+        )
+        if res.returncode != 0:
+            return
+        for name in strip_mtls_noise(res.stdout).splitlines():
+            if name.strip():
+                run_cmd(
+                    [
+                        "gcloud",
+                        "colab",
+                        "runtime-templates",
+                        "delete",
+                        name.strip(),
+                        f"--region={cfg.region}",
+                        f"--project={cfg.project_id}",
+                        "--quiet",
+                    ],
+                    check=False,
+                )
+
+    def _colab_rt_exists() -> bool:
+        res = run_cmd(
+            [
+                "gcloud",
+                "colab",
+                "runtime-templates",
+                "list",
+                f"--region={cfg.region}",
+                f"--project={cfg.project_id}",
+                f"--filter=displayName={rt_name}",
+                "--format=value(name)",
+            ],
+            check=False,
+        )
+        return res.returncode == 0 and any(
+            line.strip() for line in strip_mtls_noise(res.stdout).splitlines()
+        )
+
+    def _is_demo_datascan(scan: dict[str, Any]) -> bool:
+        short = str(scan.get("name", "")).rsplit("/", 1)[-1]
+        labels = scan.get("labels") or {}
+        return short.startswith(scan_prefix) and labels.get(DEMO_LABEL_KEY) == DEMO_LABEL_VAL
+
+    def _delete_datascans() -> None:
+        if dry_run:
+            return
+        res = run_cmd(
+            [
+                "gcloud",
+                "dataplex",
+                "datascans",
+                "list",
+                f"--location={cfg.region}",
+                f"--project={cfg.project_id}",
+                "--format=json",
+            ],
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return
+        for scan in parse_gcloud_json(res.stdout) or []:
+            if _is_demo_datascan(scan):
+                short = str(scan.get("name", "")).rsplit("/", 1)[-1]
+                run_cmd(
+                    [
+                        "gcloud",
+                        "dataplex",
+                        "datascans",
+                        "delete",
+                        short,
+                        f"--location={cfg.region}",
+                        f"--project={cfg.project_id}",
+                        "--quiet",
+                    ],
+                    check=False,
+                )
+
+    def _datascans_exist() -> bool:
+        res = run_cmd(
+            [
+                "gcloud",
+                "dataplex",
+                "datascans",
+                "list",
+                f"--location={cfg.region}",
+                f"--project={cfg.project_id}",
+                "--format=json",
+            ],
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return False
+        return any(_is_demo_datascan(s) for s in (parse_gcloud_json(res.stdout) or []))
+
+    return [
+        ResourceSpec(
+            "gcs_bucket", bucket_name, True, _create_bucket, _delete_bucket, _bucket_exists
+        ),
+        ResourceSpec(
+            "bq_dataset", dataset_ref, True, _create_dataset, _delete_dataset, _dataset_exists
+        ),
+        ResourceSpec(
+            "bq_connection", conn_path, True, _create_connection, _delete_connection, _conn_exists
+        ),
+        ResourceSpec(
+            "conn_iam",
+            f"{conn_path}:iam",
+            True,
+            _grant_conn_iam,
+            _revoke_conn_iam,
+            _conn_iam_exists,
+        ),
+        ResourceSpec(
+            "bq_reservation",
+            res_name,
+            cfg.with_reservation,
+            _create_reservation,
+            _delete_reservation,
+            _reservation_exists,
+        ),
+        ResourceSpec(
+            "colab_runtime",
+            rt_name,
+            cfg.with_colab_runtime,
+            _create_colab_rt,
+            _delete_colab_rt,
+            _colab_rt_exists,
+        ),
+        ResourceSpec(
+            "kc_datascans",
+            f"{scan_prefix}-*",
+            cfg.with_knowledge_catalog or cfg.with_data_insights,
+            lambda: None,  # created during `run` once tables exist
+            _delete_datascans,
+            _datascans_exist,
+        ),
+    ]
+
+
+def cmd_preflight(cfg: DemoConfig) -> dict[str, Any]:
+    """Non-mutating preflight check of ADC, project, APIs, and region posture."""
+    acct = parse_gcloud_value(
+        run_cmd(
+            ["gcloud", "auth", "list", "--filter=status:ACTIVE", "--format=value(account)"]
+        ).stdout
+    )
+    proj_num = _get_project_number(cfg.project_id)
+    apis_res = run_cmd(
+        [
+            "gcloud",
+            "services",
+            "list",
+            "--enabled",
+            f"--project={cfg.project_id}",
+            "--format=value(config.name)",
+        ]
+    )
+    enabled = {
+        line.strip() for line in strip_mtls_noise(apis_res.stdout).splitlines() if line.strip()
+    }
+    required_apis = [
+        "bigquery.googleapis.com",
+        "bigqueryconnection.googleapis.com",
+        "aiplatform.googleapis.com",
+        "storage.googleapis.com",
+    ]
+    if cfg.with_knowledge_catalog or cfg.with_data_insights:
+        required_apis.append("dataplex.googleapis.com")
+    if cfg.with_bq_ca:
+        required_apis.append("geminidataanalytics.googleapis.com")
+    missing_apis = [api for api in required_apis if api not in enabled]
+    return {
+        "ok": bool(acct and proj_num and not missing_apis),
+        "account": acct,
+        "project_id": cfg.project_id,
+        "project_number": proj_num,
+        "region": cfg.region,
+        "gemini_endpoint": cfg.gemini_endpoint,
+        "embedding_endpoint": cfg.embedding_endpoint,
+        "missing_apis": missing_apis,
+    }
+
+
+def _inspect_source_columns(file_path: Path, fmt: str, csv_opts: dict[str, Any]) -> list[str]:
+    if fmt == "csv":
+        encoding = str(csv_opts.get("encoding") or "UTF-8")
+        delimiter = str(csv_opts.get("delimiter", ","))
+        skip_rows = max(0, int(csv_opts.get("skip_leading_rows", 1)) - 1)
+        with file_path.open("r", encoding=encoding, newline="") as fh:
+            reader = csv.reader(fh, delimiter=delimiter)
+            for _ in range(skip_rows):
+                next(reader, None)
+            headers = next(reader, None)
+        if not headers:
+            raise ValueError(f"CSV file {file_path} has no header row")
+    else:
+        headers = list(pq.read_schema(file_path).names)
+
+    sanitized = [sanitize_header(h) for h in headers]
+    if len(set(sanitized)) != len(sanitized):
+        raise ValueError(f"Duplicate column names after sanitization in {file_path}: {sanitized}")
+    return sanitized
+
+
+def _load_entity_file(
+    bq: bigquery.Client,
+    cfg: DemoConfig,
+    entity_name: str,
+    file_path: Path,
+    fmt: str,
+    csv_opts: dict[str, Any],
+) -> set[str]:
+    table_id = f"{cfg.project_id}.{cfg.dataset_id}.raw_{validate_ident(entity_name)}"
+    sanitized = _inspect_source_columns(file_path, fmt, csv_opts)
+    if fmt == "csv":
+        schema = [bigquery.SchemaField(col, "STRING") for col in sanitized]
+        job_kwargs: dict[str, Any] = {
+            "source_format": bigquery.SourceFormat.CSV,
+            "schema": schema,
+            "skip_leading_rows": int(csv_opts.get("skip_leading_rows", 1)),
+            "field_delimiter": csv_opts.get("delimiter", ","),
+            "allow_quoted_newlines": bool(csv_opts.get("allow_quoted_newlines", False)),
+            "write_disposition": bigquery.WriteDisposition.WRITE_TRUNCATE,
+        }
+        if csv_opts.get("encoding"):
+            job_kwargs["encoding"] = str(csv_opts["encoding"])
+        job_cfg = bigquery.LoadJobConfig(**job_kwargs)
+        with file_path.open("rb") as fh:
+            bq.load_table_from_file(fh, table_id, job_config=job_cfg, location=cfg.region).result()
+        return set(sanitized)
+
+    table = pq.read_table(file_path)
+    if sanitized != list(table.column_names):
+        table = table.rename_columns(sanitized)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_pq = Path(tmpdir) / f"{file_path.stem}.sanitized.parquet"
+        pq.write_table(table, tmp_pq)
+        job_cfg = bigquery.LoadJobConfig(
+            source_format=bigquery.SourceFormat.PARQUET,
+            write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+        )
+        with tmp_pq.open("rb") as fh:
+            bq.load_table_from_file(fh, table_id, job_config=job_cfg, location=cfg.region).result()
+    return set(sanitized)
+
+
+def _wait_conn_iam_ready(bq: bigquery.Client, cfg: DemoConfig, timeout_sec: int = 90) -> None:
+    """Wait for newly granted roles/aiplatform.user on the connection SA to propagate."""
+    deadline = time.monotonic() + timeout_sec
+    probe_sql = (
+        f"SELECT AI.GENERATE(prompt => 'OK', connection_id => '{cfg.connection_ref}', "
+        f"endpoint => '{cfg.gemini_endpoint}').result AS r"
+    )
+    last_err: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            rows = list(_run_bq_script(bq, cfg, probe_sql, act_id="iam_probe").result())
+            if rows and rows[0]["r"]:
+                return
+        except Exception as exc:
+            last_err = exc
+        time.sleep(6)
+    raise RuntimeError(f"Connection IAM did not propagate within {timeout_sec}s: {last_err}")
+
+
+def cmd_up(
+    cfg: DemoConfig,
+    *,
+    data_dir: Path | None = None,
+    schema_map_path: Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Provision inventory resources, upload PDFs, load raw_*, and compile/create stg_* views."""
+    pack_dir, manifest = load_pack_manifest(cfg.repo_root, cfg.pack)
+    proj_num = _get_project_number(cfg.project_id)
+    inv = build_inventory(cfg, project_number=proj_num, dry_run=dry_run)
+
+    for spec in inv:
+        if spec.enabled:
+            print(f"[up] {'(dry-run) ' if dry_run else ''}ensure {spec.kind}: {spec.name}")
+            spec.create()
+
+    smap_file = schema_map_path or (pack_dir / "schema_map.default.yaml")
+    smap: SchemaMap = load_schema_map(smap_file)
+    if smap.pack != cfg.pack:
+        raise ValueError(f"schema_map pack {smap.pack!r} != configured pack {cfg.pack!r}")
+
+    src_dir = (data_dir or (cfg.repo_root / "data" / "generated" / cfg.pack)).resolve()
+    bucket_name = cfg.bucket_name(proj_num)
+    bq = _bq_client(cfg)
+    gcs = _gcs_client(cfg)
+
+    # Upload PDF docs if present
+    docs_dir = src_dir / "docs"
+    uploaded_docs: list[str] = []
+    if docs_dir.is_dir():
+        bucket = gcs.bucket(bucket_name)
+        for pdf in sorted(docs_dir.glob("*.pdf")):
+            blob_path = f"{cfg.pack}/docs/{pdf.name}"
+            if not dry_run:
+                bucket.blob(blob_path).upload_from_filename(
+                    str(pdf), content_type="application/pdf"
+                )
+            uploaded_docs.append(f"gs://{bucket_name}/{blob_path}")
+
+    context_vars = {
+        "project_id": cfg.project_id,
+        "dataset_id": cfg.dataset_id,
+        "region": cfg.region,
+        "pack": cfg.pack,
+        "bucket": bucket_name,
+        "connection_ref": cfg.connection_ref,
+        "gemini_endpoint": cfg.gemini_endpoint,
+        "embedding_endpoint": cfg.embedding_endpoint,
+    }
+
+    views_created: list[str] = []
+    contracts = manifest.get("contracts", {})
+    for entity_name, ent_map in smap.entities.items():
+        if entity_name not in contracts:
+            raise ValueError(f"Unknown entity {entity_name!r} in schema_map")
+        src_file = resolve_safe_data_path(src_dir, ent_map.source.path)
+        csv_opts = ent_map.source.csv.model_dump()
+        if dry_run:
+            raw_cols = set(_inspect_source_columns(src_file, ent_map.source.format, csv_opts))
+        else:
+            raw_cols = _load_entity_file(
+                bq, cfg, entity_name, src_file, ent_map.source.format, csv_opts
+            )
+        view_sql = generate_staging_view_sql(
+            project_id=cfg.project_id,
+            dataset_id=cfg.dataset_id,
+            entity_name=entity_name,
+            entity_contract=contracts[entity_name],
+            entity_mapping=ent_map,
+            raw_columns=raw_cols,
+            context_vars=context_vars,
+        )
+        if dry_run:
+            print(
+                f"[up] (dry-run) validated {src_file.name} -> "
+                f"raw_{entity_name} -> stg_{entity_name}"
+            )
+        else:
+            # Live dry-run gate before view creation
+            _run_bq_script(bq, cfg, view_sql, act_id=f"stg_{entity_name}", dry_run=True)
+            _run_bq_script(bq, cfg, view_sql, act_id=f"stg_{entity_name}", dry_run=False)
+        views_created.append(f"stg_{entity_name}")
+
+    # Load scenarios table if pack defines scenarios.yaml
+    scenarios_file = pack_dir / "scenarios.yaml"
+    if scenarios_file.is_file() and not dry_run:
+        sc_rows = yaml.safe_load(scenarios_file.read_text(encoding="utf-8")).get("scenarios", [])
+        table_id = f"{cfg.project_id}.{cfg.dataset_id}.sim_scenarios"
+        bq.load_table_from_json(
+            sc_rows,
+            table_id,
+            job_config=bigquery.LoadJobConfig(
+                autodetect=True, write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE
+            ),
+            location=cfg.region,
+        ).result()
+
+    if not dry_run:
+        print("[up] Verifying Cloud Resource Connection IAM propagation in region...")
+        _wait_conn_iam_ready(bq, cfg)
+        state = {
+            "project_id": cfg.project_id,
+            "project_number": proj_num,
+            "region": cfg.region,
+            "pack": cfg.pack,
+            "dataset_id": cfg.dataset_id,
+            "bucket": bucket_name,
+            "connection_ref": cfg.connection_ref,
+            "gemini_endpoint": cfg.gemini_endpoint,
+            "embedding_endpoint": cfg.embedding_endpoint,
+        }
+        (cfg.repo_root / "agent-config.json").write_text(
+            json.dumps(state, indent=2) + "\n", encoding="utf-8"
+        )
+
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "bucket": bucket_name,
+        "dataset": f"{cfg.project_id}.{cfg.dataset_id}",
+        "connection": cfg.connection_ref,
+        "uploaded_docs": len(uploaded_docs),
+        "views": views_created,
+    }
+
+
+def _wait_or_backfill_embeddings(bq: bigquery.Client, cfg: DemoConfig) -> dict[str, Any]:
+    """Poll async autonomous embeddings; synchronously backfill missing rows on timeout."""
+    ds = f"{cfg.project_id}.{cfg.dataset_id}"
+    deadline = time.monotonic() + cfg.embed_timeout_sec
+    ready, total = 0, 0
+    while True:
+        row = next(
+            iter(
+                _run_bq_script(
+                    bq,
+                    cfg,
+                    f"SELECT COUNTIF(ARRAY_LENGTH(embedding.result) > 0) AS rdy, COUNT(*) AS tot "
+                    f"FROM `{ds}.act6_voc_semantic`",
+                    act_id="wait_embeddings",
+                ).result()
+            )
+        )
+        ready, total = int(row["rdy"]), int(row["tot"])
+        if total > 0 and ready >= total:
+            return {"mode": "async", "ready": ready, "total": total}
+        if time.monotonic() >= deadline:
+            break
+        print(f"[run] Autonomous embeddings: {ready}/{total} ready, polling...")
+        time.sleep(15)
+
+    # Deterministic sync fallback for remaining rows only so live demos never stall
+    backfill_sql = f"""
+    CREATE OR REPLACE TABLE `{ds}.act6_voc_embeddings_sync` AS
+    SELECT
+      feedback_id,
+      AI.EMBED(
+        feedback_text,
+        connection_id => '{cfg.connection_ref}',
+        endpoint => '{cfg.embedding_endpoint}'
+      ).result AS embedding
+    FROM `{ds}.act6_voc_semantic`
+    WHERE ARRAY_LENGTH(embedding.result) IS NULL OR ARRAY_LENGTH(embedding.result) = 0;
+    """
+    _run_bq_script(bq, cfg, backfill_sql, act_id="embed_sync_fallback")
+    mode = "hybrid" if ready > 0 else "sync"
+    print(f"[run] Embedding fallback materialized ({mode}: {ready}/{total} async, rest sync)")
+    return {"mode": mode, "ready": ready, "total": total}
+
+
+def _run_knowledge_catalog_scans(cfg: DemoConfig) -> list[str]:
+    """Create & trigger Knowledge Catalog Profiling (SG GA) and optional Data Insights."""
+    created: list[str] = []
+    scan_prefix = _resource_slug(cfg)[:48].rstrip("-")
+    res_uri = (
+        f"//bigquery.googleapis.com/projects/{cfg.project_id}"
+        f"/datasets/{cfg.dataset_id}/tables/act2_scenario_roi"
+    )
+    targets: list[tuple[str, str]] = []
+    if cfg.with_knowledge_catalog:
+        targets.append(("data-profile", f"{scan_prefix}-profile-roi"))
+    if cfg.with_data_insights:
+        # Note: BigQuery Data Insights uses global Gemini processing outside US/EU today
+        targets.append(("data-documentation", f"{scan_prefix}-insights-roi"))
+
+    for scan_type, scan_id in targets:
+        print(f"[run] Creating/running Knowledge Catalog scan: {scan_id}")
+        create_res = run_cmd(
+            [
+                "gcloud",
+                "dataplex",
+                "datascans",
+                "create",
+                scan_type,
+                scan_id,
+                f"--location={cfg.region}",
+                f"--project={cfg.project_id}",
+                f"--data-source-resource={res_uri}",
+                f"--labels={DEMO_LABEL_KEY}={DEMO_LABEL_VAL}",
+                "--quiet",
+            ],
+            check=False,
+        )
+        if create_res.returncode != 0:
+            err = (create_res.stderr or create_res.stdout or "").strip()
+            if "already exists" not in err.lower():
+                print(
+                    f"[run] Warning: datascans create {scan_id} failed "
+                    f"(rc={create_res.returncode}): {err}",
+                    file=sys.stderr,
+                )
+                continue
+        run_res = run_cmd(
+            [
+                "gcloud",
+                "dataplex",
+                "datascans",
+                "run",
+                scan_id,
+                f"--location={cfg.region}",
+                f"--project={cfg.project_id}",
+                "--quiet",
+            ],
+            check=False,
+        )
+        if run_res.returncode != 0:
+            err = (run_res.stderr or run_res.stdout or "").strip()
+            print(
+                f"[run] Warning: datascans run {scan_id} failed (rc={run_res.returncode}): {err}",
+                file=sys.stderr,
+            )
+            continue
+        created.append(scan_id)
+    return created
+
+
+def cmd_run(
+    cfg: DemoConfig,
+    *,
+    acts: list[str] | None = None,
+    schema_map_path: Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Execute engine setup + pack SQL acts in DAG order."""
+    pack_dir, manifest = load_pack_manifest(cfg.repo_root, cfg.pack)
+    proj_num = _get_project_number(cfg.project_id)
+    smap = load_schema_map(schema_map_path or (pack_dir / "schema_map.default.yaml"))
+    dp_extras = smap.entities.get("daily_performance")
+    extras = dp_extras.extra_regressors if dp_extras else []
+
+    xreg_agg_select = ""
+    xreg_select = ""
+    xreg_cols = ""
+    xreg_future_select = ""
+    if extras:
+        xreg_agg_select = ",\n    " + ",\n    ".join(
+            f"{e.agg.upper()}(xreg_{e.name}) AS xreg_{e.name}" for e in extras
+        )
+        select_exprs = []
+        future_exprs = []
+        for e in extras:
+            val: int | float = int(e.future_default) if e.type == "INT64" else e.future_default
+            lit = sql_literal(val, e.type)
+            select_exprs.append(
+                f"COALESCE(a.xreg_{e.name}, CAST({lit} AS {e.type})) AS xreg_{e.name}"
+            )
+            future_exprs.append(f"CAST({lit} AS {e.type}) AS xreg_{e.name}")
+        xreg_select = ",\n  " + ",\n  ".join(select_exprs)
+        xreg_cols = ",\n  " + ",\n  ".join(f"xreg_{e.name}" for e in extras)
+        xreg_future_select = ",\n    " + ",\n    ".join(future_exprs)
+
+    variables = {
+        "project_id": cfg.project_id,
+        "dataset_id": cfg.dataset_id,
+        "region": cfg.region,
+        "pack": cfg.pack,
+        "bucket": cfg.bucket_name(proj_num),
+        "connection_ref": cfg.connection_ref,
+        "gemini_endpoint": cfg.gemini_endpoint,
+        "embedding_endpoint": cfg.embedding_endpoint,
+        "ai_row_limit": str(cfg.ai_row_limit),
+        "holiday_region": str(manifest.get("holiday_region", "SG")),
+        "horizon": str(manifest.get("forecast_horizon_days", 31)),
+        "xreg_agg_select": xreg_agg_select,
+        "xreg_select": xreg_select,
+        "xreg_cols": xreg_cols,
+        "xreg_future_select": xreg_future_select,
+    }
+
+    bq = _bq_client(cfg)
+    executed: list[dict[str, Any]] = []
+
+    # Engine setup (remote model for AI.GENERATE_TABLE)
+    engine_sql = render_sql(
+        (cfg.repo_root / "sql" / "engine" / "00_engine_setup.sql").read_text(encoding="utf-8"),
+        variables,
+    )
+    if not dry_run:
+        _run_bq_script(bq, cfg, engine_sql, act_id="engine_setup")
+
+    selected = set(acts) if acts else None
+    embed_info: dict[str, Any] | None = None
+    for act in manifest.get("acts", []):
+        aid = act["id"]
+        if selected is not None and aid not in selected:
+            continue
+        sql_path = pack_dir / "sql" / act["file"]
+        sql = render_sql(sql_path.read_text(encoding="utf-8"), variables)
+        t0 = time.monotonic()
+        print(f"[run] {'(dry-run) ' if dry_run else ''}Act {aid}: {act['file']}")
+        if not dry_run:
+            job = _run_bq_script(bq, cfg, sql, act_id=aid)
+            elapsed = round(time.monotonic() - t0, 1)
+            executed.append(
+                {
+                    "act": aid,
+                    "seconds": elapsed,
+                    "bytes_billed": int(job.total_bytes_billed or 0),
+                }
+            )
+            if act.get("hook") == "wait_embeddings":
+                embed_info = _wait_or_backfill_embeddings(bq, cfg)
+        else:
+            executed.append({"act": aid, "dry_run": True})
+
+    scans = []
+    if not dry_run and (cfg.with_knowledge_catalog or cfg.with_data_insights):
+        scans = _run_knowledge_catalog_scans(cfg)
+
+    return {
+        "ok": True,
+        "executed": executed,
+        "embeddings": embed_info,
+        "knowledge_catalog_scans": scans,
+        "bq_ca_enabled": cfg.with_bq_ca,
+    }
+
+
+def cmd_verify(cfg: DemoConfig, *, zero_cost: bool = False) -> dict[str, Any]:
+    """Verify pack assertions (HARD/SOFT) or post-teardown zero-cost cleanliness."""
+    proj_num = _get_project_number(cfg.project_id)
+    if zero_cost:
+        inv = build_inventory(cfg, project_number=proj_num)
+        residual = [{"kind": spec.kind, "name": spec.name} for spec in inv if spec.exists()]
+        return {"ok": len(residual) == 0, "zero_cost": True, "residual_resources": residual}
+
+    pack_dir, _ = load_pack_manifest(cfg.repo_root, cfg.pack)
+    spec = yaml.safe_load((pack_dir / "verify.yaml").read_text(encoding="utf-8"))
+    bq = _bq_client(cfg)
+    variables = {
+        "project_id": cfg.project_id,
+        "dataset_id": cfg.dataset_id,
+        "region": cfg.region,
+    }
+    results: list[dict[str, Any]] = []
+    hard_failed = 0
+    for check in spec.get("checks", []):
+        sql = render_sql(check["sql"], variables)
+        rows = list(_run_bq_script(bq, cfg, sql, act_id=f"verify_{check['id']}").result())
+        val = rows[0][0] if rows else None
+        passed = bool(val)
+        if not passed and check.get("severity", "HARD") == "HARD":
+            hard_failed += 1
+        results.append(
+            {
+                "id": check["id"],
+                "severity": check.get("severity", "HARD"),
+                "passed": passed,
+                "value": val,
+                "description": check.get("description", ""),
+            }
+        )
+    return {"ok": hard_failed == 0, "hard_failed": hard_failed, "checks": results}
+
+
+def cmd_down(cfg: DemoConfig, *, confirm: str | None, dry_run: bool = False) -> dict[str, Any]:
+    """Fail-closed 1:1 reverse teardown of every inventory resource."""
+    if not dry_run and confirm != cfg.project_id:
+        raise ValueError(f"Refusing teardown: pass --confirm {cfg.project_id} (got {confirm!r})")
+    proj_num = _get_project_number(cfg.project_id)
+    inv = build_inventory(cfg, project_number=proj_num, dry_run=dry_run)
+    deleted: list[dict[str, str]] = []
+    for spec in reversed(inv):
+        print(f"[down] {'(dry-run) ' if dry_run else ''}delete {spec.kind}: {spec.name}")
+        spec.delete()
+        deleted.append({"kind": spec.kind, "name": spec.name})
+    if not dry_run:
+        (cfg.repo_root / "agent-config.json").unlink(missing_ok=True)
+    return {"ok": True, "dry_run": dry_run, "deleted": deleted}

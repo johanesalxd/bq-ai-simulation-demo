@@ -1,0 +1,54 @@
+[project]
+name = "bq-ai-simulation-demo"
+version = "0.1.0"
+description = "Turnkey, modular BigQuery AI analysis, what-if ROI simulation, multimodal, and geospatial demo"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "google-auth>=2.35.0",
+    "google-cloud-bigquery>=3.27.0",
+    "google-cloud-bigquery-connection>=1.16.0",
+    "google-cloud-storage>=2.18.0",
+    "pyarrow>=17.0.0",
+    "pydantic>=2.9.0",
+    "pyyaml>=6.0.2",
+    "sqlglot>=25.24.0",
+]
+
+[project.optional-dependencies]
+notebooks = [
+    "bigframes>=2.40.0",
+    "plotly>=5.24.0",
+]
+
+[dependency-groups]
+dev = [
+    "nbformat>=5.10.4",
+    "pypdf>=5.0.0",
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+bqsim = "bqsim.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["bqsim"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff.lint.per-file-ignores]
+"notebooks/*.ipynb" = ["E501", "E712"]

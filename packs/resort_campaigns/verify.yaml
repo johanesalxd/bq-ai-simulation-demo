@@ -1,0 +1,60 @@
+checks:
+  - id: act1_forecast_rows
+    severity: HARD
+    description: Act 1 TimesFM 2.5 produced 31-day forecasts across all 6 precincts (186 rows)
+    sql: "SELECT COUNT(*) >= 180 FROM `{{project_id}}.{{dataset_id}}.act1_baseline_forecast`"
+
+  - id: act1_anomalies_detected
+    severity: HARD
+    description: Act 1 detected planted anomalies in Oct-Nov 2026
+    sql: "SELECT COUNTIF(is_anomaly) >= 2 FROM `{{project_id}}.{{dataset_id}}.act1_anomalies`"
+
+  - id: act2_scenario_roi_ordering
+    severity: HARD
+    description: Act 2 What-If ROI confirms both partnerships are ROI-positive while blanket discounting destroys value
+    sql: >
+      WITH r AS (
+        SELECT
+          MAX(IF(scenario_id = 'S2_TARGETED_GOLD', net_roi, NULL)) AS s2,
+          MAX(IF(scenario_id = 'S1_FLAGSHIP_FESTIVAL', net_roi, NULL)) AS s1,
+          MAX(IF(scenario_id = 'S3_BLANKET_DISCOUNT', net_roi, NULL)) AS s3
+        FROM `{{project_id}}.{{dataset_id}}.act2_scenario_roi`
+      )
+      SELECT s2 > 0 AND s1 > 0 AND s3 < 0 FROM r
+
+  - id: act3_proposal_predictions
+    severity: HARD
+    description: Act 3 Boosted Tree scored all 6 proposed partnerships with feature attributions
+    sql: "SELECT COUNT(*) = 6 AND COUNTIF(ARRAY_LENGTH(top_feature_attributions) > 0) = 6 FROM `{{project_id}}.{{dataset_id}}.act3_proposal_predictions`"
+
+  - id: act4_contribution_insights
+    severity: HARD
+    description: Act 4 Contribution Analysis surfaced multi-dimensional uplift drivers
+    sql: "SELECT COUNT(*) >= 3 FROM `{{project_id}}.{{dataset_id}}.act4_insights`"
+
+  - id: act5_voc_enriched
+    severity: HARD
+    description: Act 5 Gemini SQL enriched multilingual feedback, safety alerts, and complaint actions
+    sql: >
+      SELECT
+        (SELECT COUNT(*) >= 50 FROM `{{project_id}}.{{dataset_id}}.act5_voc_enriched` WHERE sentiment IS NOT NULL)
+        AND (SELECT COUNT(*) >= 1 FROM `{{project_id}}.{{dataset_id}}.act5_safety_alerts`)
+        AND (SELECT COUNT(*) >= 5 FROM `{{project_id}}.{{dataset_id}}.act5_complaint_actions`)
+
+  - id: act6_semantic_search
+    severity: HARD
+    description: Act 6 Autonomous Embeddings + Vector Search returned top-5 matches
+    sql: "SELECT COUNT(*) >= 5 FROM `{{project_id}}.{{dataset_id}}.act6_semantic_matches`"
+
+  - id: act7_multimodal_pdfs
+    severity: HARD
+    description: Act 7 Multimodal ObjectRef extracted structured risk analysis from all 6 GCS PDFs
+    sql: "SELECT COUNT(*) = 6 AND COUNTIF(risk_flags IS NOT NULL AND LENGTH(risk_flags) > 5) >= 4 FROM `{{project_id}}.{{dataset_id}}.act7_doc_risks`"
+
+  - id: act8_geospatial
+    severity: HARD
+    description: Act 8 Geospatial precinct summary covers all 6 precincts and flags GPS mismatches
+    sql: >
+      SELECT
+        (SELECT COUNT(*) = 6 FROM `{{project_id}}.{{dataset_id}}.act8_precinct_geo_summary`)
+        AND (SELECT COUNT(*) >= 5 FROM `{{project_id}}.{{dataset_id}}.act8_gps_mismatches`)
