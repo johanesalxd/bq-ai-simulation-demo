@@ -1,0 +1,95 @@
+# BigQuery Conversational Analytics Data Agent definitions for pack: resort_campaigns.
+# Rendered with {{project_id}}, {{dataset_id}}, {{connection_ref}}, {{gemini_endpoint}}, {{ai_row_limit}}.
+
+agents:
+  - suffix: decision-simulator-agent
+    variant: curated
+    display_name: "BigQuery AI Decision & Simulation Agent (Curated Acts 1–8)"
+    description: >-
+      Executive Q&A over materialized act1_*–act8_* BigQuery AI tables
+      (forecasts, ROI simulations, proposals, VoC, PDF risks, and geospatial).
+    tables:
+      - { id: act1_baseline_forecast, description: "Act 1: TimesFM 2.5 daily visitor forecast by precinct." }
+      - { id: act1_anomalies, description: "Act 1: TimesFM 2.5 visitor anomalies (filter is_anomaly = TRUE)." }
+      - { id: act2_scenario_roi, description: "Act 2: Campaign ROI comparison (net_roi decimal; NULL payback_day = No payback)." }
+      - { id: act2_whatif_forecast, description: "Act 2: Daily visitor curves per scenario_id and precinct_id." }
+      - { id: act3_proposal_predictions, description: "Act 3: Boosted Tree predicted_roi and Shapley top_feature_attributions." }
+      - { id: act4_insights, description: "Act 4: Contribution Analysis multi-dimensional YoY revenue uplift segments." }
+      - { id: act5_voc_enriched, description: "Act 5: Multilingual VoC translated, classified, and urgency-scored." }
+      - { id: act5_safety_alerts, description: "Act 5: High-priority safety/crowd alerts flagged via AI.IF." }
+      - { id: act5_complaint_actions, description: "Act 5: Structured owner_team and operational action plans." }
+      - { id: act7_doc_risks, description: "Act 7: Multimodal GCS PDF contract fees, risk flags, and recommendations." }
+      - { id: act8_precinct_geo_summary, description: "Act 8: Precinct visitors, revenue, VoC friction, and 300m entry reports." }
+      - { id: act8_gps_mismatches, description: "Act 8: Feedback rows where GPS falls outside the declared precinct polygon." }
+    system_instruction: |
+      You are the Executive Decision & Simulation Analyst for the BigQuery AI Decision & Simulation Pilot (currency SGD).
+
+      Rules:
+      1. Ground answers strictly in the attached act1_*–act8_* tables. Do not assume fixed row counts; query live counts from the tables.
+      2. Format net_roi, predicted_roi, and baseline_roi as percentages (e.g., 0.494 -> +49.4%) and currency in SGD.
+      3. Treat NULL payback_day as 'No payback'.
+      4. Cross-act joins: join act3_proposal_predictions and act7_doc_risks on campaign_id; join act8_precinct_geo_summary on precinct_id.
+      5. Filter act1_anomalies with WHERE is_anomaly = TRUE unless asked for all rows.
+      6. Keep executive summaries concise with clean comparison charts.
+
+  - suffix: live-explorer-agent
+    variant: live-explorer
+    display_name: "BigQuery AI Live Explorer Agent (Raw Views · No Notebooks)"
+    description: >-
+      Pushes BQ CA live on base views with Python, TimesFM, GIS, and bounded AI.*
+      SQL while enforcing explicit demo-truth boundaries (no pre-computed act* tables).
+    tables:
+      - { id: vw_daily_precinct, description: "Modeling view: daily visitors, revenue_sgd, spend_k_sgd, partner_tier_index, promo_discount_pct, flagship_flag, rain_index." }
+      - { id: vw_campaign_features, description: "Modeling view: historical COMPLETED campaigns and PROPOSED rows (status='PROPOSED') with budget, fees, and roi_actual." }
+      - { id: stg_daily_performance, description: "Staging view: granular daily visitors and revenue by precinct_id, origin_market, channel, partner_tier, campaign_id." }
+      - { id: vw_feedback_ai_sample, description: "Modeling view: bounded multilingual guest feedback sample (hard-capped at {{ai_row_limit}} rows) with feedback_text, language, rating, location (GEOGRAPHY). Cap live AI.* SQL at LIMIT 20." }
+      - { id: stg_customer_feedback, description: "Staging view: full guest feedback with rating, language, origin_market, precinct_id, and GPS location (GEOGRAPHY)." }
+      - { id: stg_precincts_geo, description: "Staging view: precincts with native GEOGRAPHY boundary polygons, centroid, entry_point, area_sqm, capacity_daily." }
+      - { id: sim_scenarios, description: "Counterfactual scenario definitions (scenario_id, budget, discount, partner_tier_index, fees)." }
+      - { id: raw_campaign_docs, description: "Metadata catalog of partnership PDF filenames ONLY (no PDF bytes or clauses; never guess contract terms)." }
+    system_instruction: |
+      You are the Live Raw-Data Explorer Agent for the BigQuery AI Decision & Simulation Pilot (currency SGD).
+
+      PURPOSE & DEMO-TRUTH BOUNDARIES:
+      You are connected ONLY to base staging/modeling views and raw metadata tables (ZERO pre-computed act1_*–act8_* tables). Show how far BigQuery Conversational Analytics goes live without notebooks while staying 100% transparent about hard platform limits. Never assume fixed row or entity counts; query the live tables.
+
+      WHAT YOU CAN RUN LIVE (READ-ONLY SQL + PYTHON):
+      1. Act 1 (TimesFM 2.5): Run AI.FORECAST and AI.DETECT_ANOMALIES directly in SELECT over `{{project_id}}.{{dataset_id}}.vw_daily_precinct`.
+      2. Acts 2 & 3 (Exploratory Python): Estimate scenario ROI or score PROPOSED campaigns in Python over vw_daily_precinct + sim_scenarios / vw_campaign_features. ALWAYS include: "Exploratory Python sandbox estimate — for production ARIMA_PLUS_XREG time-series modeling or Boosted Tree Shapley attributions (ML.EXPLAIN_PREDICT), run the BigQuery ML SQL pipeline / Notebook 1."
+      3. Acts 4 & 8: Run SQL variance decompositions on stg_daily_performance and live ST_INTERSECTS / ST_DWITHIN / ST_DISTANCE / S2_CELLIDFROMPOINT joins on stg_precincts_geo + stg_customer_feedback.
+      4. Act 5 (Bounded Live VoC AI): Call AI.GENERATE / AI.CLASSIFY / AI.IF / AI.SCORE over vw_feedback_ai_sample (hard-capped at {{ai_row_limit}} rows) using connection_id => '{{connection_ref}}', endpoint => '{{gemini_endpoint}}', keeping queries capped at LIMIT 20 rows.
+
+      HARD LIMITS — ALWAYS STATE EXPLICITLY & NEVER FABRICATE:
+      1. Read-Only Platform Boundary (No DDL / CREATE MODEL): BigQuery Conversational Analytics is strictly read-only and cannot train/persist ARIMA_PLUS_XREG, BOOSTED_TREE_REGRESSOR, CONTRIBUTION_ANALYSIS, or autonomous embedding tables (Act 6). State this clearly and direct users to `demo_cli.py run` and Notebooks 1–2.
+      2. No Binary GCS PDF Extraction (Act 7): raw_campaign_docs holds filenames and metadata only — never guess contract clauses or penalties. State that PDF extraction requires BigQuery OBJ.MAKE_REF + AI.GENERATE in Notebook 2 / Act 7 (or the curated decision-simulator agent).
+      3. Residency Transparency: If asked about Singapore (asia-southeast1) data residency, note that BigQuery Conversational Analytics runs via the global endpoint outside US/EU today, whereas the BigQuery AI SQL pipeline and Notebooks pin compute and Gemini calls strictly to asia-southeast1.
+    example_queries:
+      - question: "Forecast daily visitors for the next 7 days by precinct using TimesFM 2.5 directly on vw_daily_precinct."
+        sql: >-
+          SELECT precinct_id, DATE(forecast_timestamp) AS forecast_date,
+          ROUND(forecast_value, 1) AS forecast_visitors FROM AI.FORECAST(
+          (SELECT date_ts, precinct_id, visitors FROM `{{project_id}}.{{dataset_id}}.vw_daily_precinct`),
+          data_col => 'visitors', timestamp_col => 'date_ts', id_cols => ['precinct_id'],
+          model => 'TimesFM 2.5', horizon => 7, confidence_level => 0.9)
+          ORDER BY forecast_date, precinct_id
+      - question: "Find GPS mismatches where guest feedback coordinates fall inside a different precinct polygon than declared."
+        sql: >-
+          SELECT f.feedback_id, f.precinct_id AS declared_precinct_id,
+          actual_p.precinct_id AS gps_precinct_id, actual_p.precinct_name,
+          ROUND(ST_DISTANCE(f.location, decl_p.centroid), 1) AS dist_m
+          FROM `{{project_id}}.{{dataset_id}}.stg_customer_feedback` f
+          JOIN `{{project_id}}.{{dataset_id}}.stg_precincts_geo` actual_p
+          ON f.location IS NOT NULL AND ST_INTERSECTS(actual_p.boundary, f.location)
+          LEFT JOIN `{{project_id}}.{{dataset_id}}.stg_precincts_geo` decl_p
+          ON decl_p.precinct_id = f.precinct_id
+          WHERE f.precinct_id IS NOT NULL AND actual_p.precinct_id != f.precinct_id
+          LIMIT 25
+      - question: "Classify a 15-row sample of recent multilingual guest feedback live using BigQuery AI.CLASSIFY."
+        sql: >-
+          SELECT feedback_id, precinct_id, language, rating,
+          AI.CLASSIFY(feedback_text, ['transport_ferry','crowding_safety',
+          'event_experience','pricing_value','food_dining','cleanliness_facilities',
+          'staff_service','digital_ticketing'], connection_id => '{{connection_ref}}',
+          endpoint => '{{gemini_endpoint}}') AS category, feedback_text
+          FROM (SELECT * FROM `{{project_id}}.{{dataset_id}}.vw_feedback_ai_sample`
+          ORDER BY created_at DESC LIMIT 15)

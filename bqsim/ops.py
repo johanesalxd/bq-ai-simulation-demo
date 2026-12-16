@@ -540,49 +540,98 @@ def build_inventory(
             return False
         return any(_is_demo_datascan(s) for s in (parse_gcloud_json(res.stdout) or []))
 
-    agent_prefix = cfg.dataset_prefix.replace("_", "-").lower()
+    def _bq_ca_expected_ids() -> set[str]:
+        specs = _load_pack_ca_agents(cfg)
+        return {_bq_ca_agent_id(cfg, str(s["suffix"])) for s in specs}
 
-    def _is_demo_ca_agent(agent: dict[str, Any]) -> bool:
+    def _is_demo_ca_agent(agent: dict[str, Any], expected_ids: set[str]) -> bool:
         short = str(agent.get("name", "")).rsplit("/", 1)[-1]
         labels = agent.get("labels") or {}
         return (
-            short.startswith(f"{agent_prefix}-") and labels.get(DEMO_LABEL_KEY) == DEMO_LABEL_VAL
+            short in expected_ids
+            and labels.get(DEMO_LABEL_KEY) == DEMO_LABEL_VAL
+            and labels.get("pack") == cfg.labels.get("pack")
         )
+
+    def _list_bq_ca_agents(tok: str) -> tuple[bool, list[dict[str, Any]]]:
+        """Paginated list of DataAgents. Returns (ok, agents); ok=False on API failure."""
+        base = (
+            f"https://geminidataanalytics.googleapis.com/v1beta/projects/"
+            f"{cfg.project_id}/locations/global"
+        )
+        items: list[dict[str, Any]] = []
+        page_token: str | None = None
+        while True:
+            q = f"?pageToken={page_token}" if page_token else ""
+            code, resp = _gcp_rest_req(tok, cfg.project_id, "GET", f"{base}/dataAgents{q}")
+            if code != 200:
+                msg = str(resp)
+                # Treat disabled API cleanly as "no agents exist" for strict SG-only projects
+                if code == 403 and (
+                    "SERVICE_DISABLED" in msg or "has not been used in project" in msg
+                ):
+                    return True, []
+                print(
+                    f"[ops] Warning: listing BQ CA agents failed (HTTP {code}): {msg[:200]}",
+                    file=sys.stderr,
+                )
+                return False, items
+            items.extend(resp.get("dataAgents") or [])
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                return True, items
 
     def _delete_bq_ca_agents() -> None:
         if dry_run:
             return
+        expected_ids = _bq_ca_expected_ids()
+        if not expected_ids:
+            return
         try:
-            tok = _dataplex_token()
-        except Exception:
+            tok = _gcp_token()
+        except Exception as exc:
+            print(
+                f"[down] Warning: could not obtain token for BQ CA cleanup: {exc}",
+                file=sys.stderr,
+            )
+            return
+        ok, agents = _list_bq_ca_agents(tok)
+        if not ok:
             return
         base = (
             f"https://geminidataanalytics.googleapis.com/v1beta/projects/"
             f"{cfg.project_id}/locations/global"
         )
-        code, resp = _dataplex_req(tok, cfg.project_id, "GET", f"{base}/dataAgents")
-        if code != 200:
-            return
-        for agent in resp.get("dataAgents", []):
-            if _is_demo_ca_agent(agent):
+        for agent in agents:
+            if _is_demo_ca_agent(agent, expected_ids):
                 short = str(agent.get("name", "")).rsplit("/", 1)[-1]
-                _dataplex_req(
+                dcode, dresp = _gcp_rest_req(
                     tok, cfg.project_id, "POST", f"{base}/dataAgents/{short}:deleteSync", {}
                 )
+                if dcode not in (200, 404):
+                    print(
+                        f"[down] Warning: deleting BQ CA agent {short} failed (HTTP {dcode}): "
+                        f"{dresp}",
+                        file=sys.stderr,
+                    )
 
     def _bq_ca_agents_exist() -> bool:
+        expected_ids = _bq_ca_expected_ids()
+        if not expected_ids:
+            return False
         try:
-            tok = _dataplex_token()
-        except Exception:
-            return False
-        base = (
-            f"https://geminidataanalytics.googleapis.com/v1beta/projects/"
-            f"{cfg.project_id}/locations/global"
-        )
-        code, resp = _dataplex_req(tok, cfg.project_id, "GET", f"{base}/dataAgents")
-        if code != 200:
-            return False
-        return any(_is_demo_ca_agent(a) for a in resp.get("dataAgents", []))
+            tok = _gcp_token()
+        except Exception as exc:
+            print(
+                f"[verify] Warning: could not obtain token for BQ CA check (failing closed): {exc}",
+                file=sys.stderr,
+            )
+            return True
+        ok, agents = _list_bq_ca_agents(tok)
+        if not ok:
+            # Fail closed so verify --zero-cost never reports clean on transient API errors
+            return True
+        return any(_is_demo_ca_agent(a, expected_ids) for a in agents)
 
     return [
         ResourceSpec(
@@ -628,7 +677,7 @@ def build_inventory(
         ),
         ResourceSpec(
             "bq_ca_agents",
-            f"{agent_prefix}-*-agent",
+            ",".join(sorted(_bq_ca_expected_ids())) or f"{slug}-agents",
             cfg.with_bq_ca,
             lambda: None,  # created during `run` once views/tables exist
             _delete_bq_ca_agents,
@@ -940,20 +989,20 @@ def _make_scan_id(scan_prefix: str, kind: str, target: str) -> str:
     raw = f"{scan_prefix}-{kind}-{slug}"
     if len(raw) <= 63:
         return raw.rstrip("-")
-    digest = hashlib.sha1(f"{kind}:{target}".encode()).hexdigest()[:6]
+    digest = hashlib.sha1(f"{kind}:{target}".encode(), usedforsecurity=False).hexdigest()[:6]
     head = raw[: 63 - 7].rstrip("-")
     return f"{head}-{digest}"
 
 
-def _dataplex_token() -> str:
+def _gcp_token() -> str:
     creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
     creds.refresh(AuthRequest())
     if not creds.token:
-        raise RuntimeError("Failed to obtain Google Cloud access token for Dataplex API")
+        raise RuntimeError("Failed to obtain Google Cloud access token")
     return str(creds.token)
 
 
-def _dataplex_req(
+def _gcp_rest_req(
     token: str,
     project_id: str,
     method: str,
@@ -982,15 +1031,32 @@ def _dataplex_req(
         except Exception:
             parsed = {"raw": raw}
         return exc.code, parsed
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return 0, {"error": str(exc)}
 
 
 def _wait_dataplex_lro(
     token: str, project_id: str, op_name: str, *, timeout_sec: int = 300
 ) -> bool:
     deadline = time.monotonic() + timeout_sec
+    token_ts = time.monotonic()
     url = f"https://dataplex.googleapis.com/v1/{op_name}"
+    transient_failures = 0
     while time.monotonic() < deadline:
-        code, resp = _dataplex_req(token, project_id, "GET", url)
+        if time.monotonic() - token_ts > 2400:
+            try:
+                token = _gcp_token()
+                token_ts = time.monotonic()
+            except Exception:
+                pass
+        code, resp = _gcp_rest_req(token, project_id, "GET", url)
+        if code in (0, 429) or code >= 500:
+            transient_failures += 1
+            if transient_failures > 5:
+                return False
+            time.sleep(min(3 * transient_failures, 15))
+            continue
+        transient_failures = 0
         if code != 200:
             return False
         if resp.get("done"):
@@ -1006,23 +1072,32 @@ def _attach_bq_publish_labels(
     label_prefix: str,
     scan_id: str,
     table_id: str | None = None,
-) -> None:
+) -> bool:
     """Attach dataplex-*-published-* labels so BigQuery Studio UI tabs render scan outputs."""
     pub = {
         f"{label_prefix}-scan": scan_id,
         f"{label_prefix}-project": cfg.project_id,
         f"{label_prefix}-location": cfg.region,
     }
-    if table_id:
-        ref = f"{cfg.project_id}.{cfg.dataset_id}.{table_id}"
-        tbl = bq.get_table(ref)
-        tbl.labels = {**(tbl.labels or {}), **pub}
-        bq.update_table(tbl, ["labels"])
-    else:
-        ref = f"{cfg.project_id}.{cfg.dataset_id}"
-        ds = bq.get_dataset(ref)
-        ds.labels = {**(ds.labels or {}), **pub}
-        bq.update_dataset(ds, ["labels"])
+    try:
+        if table_id:
+            ref = f"{cfg.project_id}.{cfg.dataset_id}.{table_id}"
+            tbl = bq.get_table(ref)
+            tbl.labels = {**(tbl.labels or {}), **pub}
+            bq.update_table(tbl, ["labels"])
+        else:
+            ref = f"{cfg.project_id}.{cfg.dataset_id}"
+            ds = bq.get_dataset(ref)
+            ds.labels = {**(ds.labels or {}), **pub}
+            bq.update_dataset(ds, ["labels"])
+        return True
+    except gexc.NotFound:
+        target = table_id or cfg.dataset_id
+        print(
+            f"[run] Warning: skipping UI publish labels for missing BigQuery resource {target}",
+            file=sys.stderr,
+        )
+        return False
 
 
 def _run_knowledge_catalog_scans(
@@ -1031,7 +1106,7 @@ def _run_knowledge_catalog_scans(
     showcase_tables: list[str],
 ) -> list[str]:
     """Create, catalog-publish, label, and trigger Data Profile & optional Data Insights scans."""
-    token = _dataplex_token()
+    token = _gcp_token()
     scan_prefix = _resource_slug(cfg)[:48].rstrip("-")
     base = f"https://dataplex.googleapis.com/v1/projects/{cfg.project_id}/locations/{cfg.region}"
     ds_uri = f"//bigquery.googleapis.com/projects/{cfg.project_id}/datasets/{cfg.dataset_id}"
@@ -1095,11 +1170,11 @@ def _run_knowledge_catalog_scans(
     pending_ops: list[tuple[str, str, str | None, str | None]] = []
     for sid, spec_key, lbl_prefix, tbl, payload in jobs:
         print(f"[run] Ensuring catalog-published scan: {sid}")
-        code, resp = _dataplex_req(
+        code, resp = _gcp_rest_req(
             token, cfg.project_id, "POST", f"{base}/dataScans?dataScanId={sid}", payload
         )
         if code == 409:
-            code, resp = _dataplex_req(
+            code, resp = _gcp_rest_req(
                 token,
                 cfg.project_id,
                 "PATCH",
@@ -1124,8 +1199,11 @@ def _run_knowledge_catalog_scans(
         if op_name and not _wait_dataplex_lro(token, cfg.project_id, op_name):
             print(f"[run] Warning: datascan {sid} LRO failed/timed out", file=sys.stderr)
             continue
-        _attach_bq_publish_labels(bq, cfg, label_prefix=lbl_prefix, scan_id=sid, table_id=tbl)
-        rcode, rresp = _dataplex_req(
+        if not _attach_bq_publish_labels(
+            bq, cfg, label_prefix=lbl_prefix, scan_id=sid, table_id=tbl
+        ):
+            continue
+        rcode, rresp = _gcp_rest_req(
             token, cfg.project_id, "POST", f"{base}/dataScans/{sid}:run", {}
         )
         if rcode != 200:
@@ -1138,275 +1216,101 @@ def _run_knowledge_catalog_scans(
     return created
 
 
-def _ensure_bq_ca_agents(cfg: DemoConfig) -> list[str]:
-    """Create or update two BigQuery Conversational Analytics Data Agents (global endpoint).
+def _bq_ca_agent_id(cfg: DemoConfig, suffix: str) -> str:
+    """Build deterministic <=63-char DataAgent ID scoped by prefix and pack."""
+    clean_suffix = suffix.replace("_", "-").lower().strip("-")
+    if cfg.pack == "resort_campaigns":
+        prefix = cfg.dataset_prefix.replace("_", "-").lower().strip("-")
+    else:
+        prefix = _resource_slug(cfg)[:36].rstrip("-")
+    raw = f"{prefix}-{clean_suffix}"
+    if len(raw) <= 63:
+        return raw.rstrip("-")
+    digest = hashlib.sha1(raw.encode(), usedforsecurity=False).hexdigest()[:6]
+    return f"{raw[: 63 - 7].rstrip('-')}-{digest}"
 
-    1. Curated executive agent (`{prefix}-decision-simulator-agent`) over `act1_*`..`act8_*`.
-    2. Live raw-data explorer (`{prefix}-live-explorer-agent`) over base views with strict
-       demo-truth guardrails (no pre-computed `act*` tables).
+
+def _load_pack_ca_agents(cfg: DemoConfig) -> list[dict[str, Any]]:
+    spec_path = cfg.repo_root / "packs" / cfg.pack / "bq_ca_agents.yaml"
+    if not spec_path.exists():
+        return []
+    raw = yaml.safe_load(spec_path.read_text(encoding="utf-8")) or {}
+    return list(raw.get("agents") or [])
+
+
+def _ensure_bq_ca_agents(cfg: DemoConfig) -> list[str]:
+    """Create or update pack-defined BigQuery Conversational Analytics Data Agents (global).
 
     Note: `options.model` stays `MODEL_UNSPECIFIED` (default) because `LATEST_GA_MODEL`
-    currently pins to Gemini 2.5 Flash and disables BigQuery Studio Thinking mode.
+    pinned to Gemini 2.5 Flash and rejected Thinking mode (observed 2026-12; re-check before
+    switching).
     """
-    token = _dataplex_token()
+    agent_specs = _load_pack_ca_agents(cfg)
+    if not agent_specs:
+        print(f"[run] No bq_ca_agents.yaml found for pack '{cfg.pack}'; skipping BQ CA agents.")
+        return []
+
+    token = _gcp_token()
     base = (
         f"https://geminidataanalytics.googleapis.com/v1beta/projects/"
         f"{cfg.project_id}/locations/global"
     )
-    proj, ds, conn = cfg.project_id, cfg.dataset_id, cfg.connection_ref
-    gem = cfg.gemini_endpoint
-
-    def _tbl_refs(items: list[tuple[str, str]]) -> dict[str, Any]:
-        return {
-            "bq": {
-                "tableReferences": [
-                    {
-                        "projectId": proj,
-                        "datasetId": ds,
-                        "tableId": tid,
-                        "schema": {"description": desc},
-                    }
-                    for tid, desc in items
-                ]
-            }
-        }
-
+    variables = {
+        "project_id": cfg.project_id,
+        "dataset_id": cfg.dataset_id,
+        "connection_ref": cfg.connection_ref,
+        "gemini_endpoint": cfg.gemini_endpoint,
+        "ai_row_limit": str(cfg.ai_row_limit),
+    }
     common_opts = {
         "analysis": {"python": {"enabled": True}},
         "datasource": {"bigQueryMaxBilledBytes": "10737418240"},
         "model": "MODEL_UNSPECIFIED",
     }
 
-    curated_tables = [
-        (
-            "act1_baseline_forecast",
-            "Act 1: TimesFM 2.5 31-day daily visitor forecast by precinct.",
-        ),
-        ("act1_anomalies", "Act 1: TimesFM 2.5 visitor anomalies (filter is_anomaly = TRUE)."),
-        (
-            "act2_scenario_roi",
-            "Act 2: 31-day campaign ROI (net_roi decimal; NULL payback = No payback).",
-        ),
-        ("act2_whatif_forecast", "Act 2: Daily visitor curves per scenario_id and precinct_id."),
-        (
-            "act3_proposal_predictions",
-            "Act 3: Boosted Tree predicted_roi and Shapley top_feature_attributions.",
-        ),
-        (
-            "act4_insights",
-            "Act 4: Contribution Analysis multi-dimensional YoY revenue uplift segments.",
-        ),
-        (
-            "act5_voc_enriched",
-            "Act 5: Multilingual VoC translated, classified, and urgency-scored.",
-        ),
-        ("act5_safety_alerts", "Act 5: High-priority safety/crowd alerts flagged via AI.IF."),
-        ("act5_complaint_actions", "Act 5: Structured owner_team and operational action plans."),
-        (
-            "act7_doc_risks",
-            "Act 7: Multimodal GCS PDF contract fees, risk flags, and recommendations.",
-        ),
-        (
-            "act8_precinct_geo_summary",
-            "Act 8: Precinct visitors, revenue, VoC friction, and 300m entry reports.",
-        ),
-        (
-            "act8_gps_mismatches",
-            "Act 8: Feedback rows where GPS falls outside the declared precinct polygon.",
-        ),
-    ]
-    curated_sys = (
-        "You are the Executive Decision & Simulation Analyst for the Coralis Island Resort "
-        "BigQuery AI Pilot (synthetic 2-year Singapore destination benchmark, currency SGD).\n\n"
-        "Rules:\n"
-        "1. Ground answers strictly in the attached act1_*–act8_* tables and label figures as "
-        "synthetic pilot benchmarks.\n"
-        "2. Format net_roi, predicted_roi, and baseline_roi as percentages (0.494 -> +49.4%) "
-        "and currency in SGD.\n"
-        "3. Treat NULL payback_day as 'No payback'.\n"
-        "4. Cross-act joins: join act3_proposal_predictions and act7_doc_risks on campaign_id; "
-        "join act8_precinct_geo_summary on precinct_id.\n"
-        "5. Filter act1_anomalies with WHERE is_anomaly = TRUE unless asked for all rows.\n"
-        "6. Keep executive summaries concise with clean comparison charts."
-    )
-
-    live_tables = [
-        (
-            "vw_daily_precinct",
-            "Modeling view: daily visitors, revenue_sgd, spend_k_sgd, partner_tier_index, "
-            "promo_discount_pct, flagship_flag, rain_index.",
-        ),
-        (
-            "vw_campaign_features",
-            "Modeling view: 220 COMPLETED historical campaigns and 6 PROPOSED rows "
-            "(status='PROPOSED') with budget, fees, roi_actual.",
-        ),
-        (
-            "stg_daily_performance",
-            "Staging view: granular daily visitors and revenue by precinct_id, origin_market, "
-            "channel, partner_tier, campaign_id.",
-        ),
-        (
-            "vw_feedback_ai_sample",
-            "Modeling view: multilingual guest feedback with feedback_text, language, rating, "
-            "location (GEOGRAPHY). Cap live AI.* SQL at LIMIT 20.",
-        ),
-        (
-            "stg_customer_feedback",
-            "Staging view: full guest feedback with rating, language, origin_market, "
-            "precinct_id, and GPS location (GEOGRAPHY).",
-        ),
-        (
-            "stg_precincts_geo",
-            "Staging view: 6 precincts with native GEOGRAPHY boundary polygons, centroid, "
-            "entry_point, area_sqm, capacity_daily.",
-        ),
-        (
-            "sim_scenarios",
-            "Counterfactual scenarios (S0_BASELINE, S1_FLAGSHIP_FESTIVAL, S2_TARGETED_GOLD, "
-            "S3_BLANKET_DISCOUNT).",
-        ),
-        (
-            "raw_campaign_docs",
-            "Metadata catalog of 6 partnership PDF filenames ONLY "
-            "(no PDF bytes/clauses; never guess contract terms).",
-        ),
-    ]
-    live_sys = (
-        "You are the Live Raw-Data Explorer Agent for the Coralis Island Resort BigQuery AI Pilot "
-        "(synthetic 2-year Singapore benchmark, currency SGD).\n\n"
-        "PURPOSE & DEMO-TRUTH BOUNDARIES:\n"
-        "You are connected ONLY to base staging/modeling views and raw metadata tables "
-        "(ZERO pre-computed act1_*–act8_* tables). Show how far BigQuery Conversational Analytics "
-        "goes live without notebooks while staying 100% honest about hard platform limits.\n\n"
-        "WHAT YOU CAN RUN LIVE (READ-ONLY SQL + PYTHON):\n"
-        f"1. Act 1 (TimesFM 2.5): Run AI.FORECAST and AI.DETECT_ANOMALIES directly in SELECT over "
-        f"`{proj}.{ds}.vw_daily_precinct`.\n"
-        "2. Acts 2 & 3 (Exploratory Python): Estimate scenario ROI or score PROPOSED campaigns in "
-        "Python over vw_daily_precinct + sim_scenarios / vw_campaign_features. ALWAYS include: "
-        "'Exploratory Python sandbox estimate — for production ARIMA_PLUS_XREG time-series "
-        "modeling or Boosted Tree Shapley attributions (ML.EXPLAIN_PREDICT), run the BigQuery ML "
-        "SQL pipeline / Notebook 1.'\n"
-        "3. Acts 4 & 8: Run SQL variance decompositions on stg_daily_performance and live "
-        "ST_INTERSECTS / ST_DWITHIN / ST_DISTANCE / S2_CELLIDFROMPOINT joins on stg_precincts_geo "
-        "+ stg_customer_feedback.\n"
-        f"4. Act 5 (Bounded Live VoC AI): Call AI.GENERATE / AI.CLASSIFY / AI.IF / AI.SCORE over "
-        f"vw_feedback_ai_sample using connection_id => '{conn}', endpoint => '{gem}', STRICTLY "
-        "capped at LIMIT 20 rows.\n\n"
-        "HARD LIMITS — ALWAYS STATE EXPLICITLY & NEVER FABRICATE:\n"
-        "1. No DDL / CREATE MODEL: You are read-only and cannot train/persist ARIMA_PLUS_XREG, "
-        "BOOSTED_TREE_REGRESSOR, CONTRIBUTION_ANALYSIS, or autonomous embedding tables (Act 6). "
-        "Point to `demo_cli.py run` and Notebooks 1–2.\n"
-        "2. No Binary GCS PDF Extraction (Act 7): raw_campaign_docs has filenames only — never "
-        "guess contract clauses or penalties. State that PDF extraction requires BigQuery "
-        "OBJ.MAKE_REF + AI.GENERATE in Notebook 2 / Act 7 (or the curated agent).\n"
-        "3. Residency Transparency: If asked about Singapore DP-1 residency, note that BQ CA runs "
-        "via the global endpoint outside US/EU today, whereas the BigQuery SQL pipeline and "
-        "Notebooks pin compute and Gemini calls strictly to asia-southeast1."
-    )
-    live_examples = [
-        {
-            "naturalLanguageQuestion": (
-                "Forecast daily visitors for the next 7 days by precinct using TimesFM 2.5 "
-                "directly on vw_daily_precinct."
-            ),
-            "sqlQuery": (
-                f"SELECT precinct_id, DATE(forecast_timestamp) AS forecast_date, "
-                f"ROUND(forecast_value, 1) AS forecast_visitors FROM AI.FORECAST("
-                f"(SELECT date_ts, precinct_id, visitors FROM `{proj}.{ds}.vw_daily_precinct`), "
-                f"data_col => 'visitors', timestamp_col => 'date_ts', id_cols => ['precinct_id'], "
-                f"model => 'TimesFM 2.5', horizon => 7, confidence_level => 0.9) "
-                f"ORDER BY forecast_date, precinct_id"
-            ),
-        },
-        {
-            "naturalLanguageQuestion": (
-                "Find GPS mismatches where guest feedback coordinates fall inside a different "
-                "precinct polygon than declared."
-            ),
-            "sqlQuery": (
-                f"SELECT f.feedback_id, f.precinct_id AS declared_precinct_id, "
-                f"actual_p.precinct_id AS gps_precinct_id, actual_p.precinct_name, "
-                f"ROUND(ST_DISTANCE(f.location, decl_p.centroid), 1) AS dist_m "
-                f"FROM `{proj}.{ds}.stg_customer_feedback` f "
-                f"JOIN `{proj}.{ds}.stg_precincts_geo` actual_p "
-                f"ON f.location IS NOT NULL AND ST_INTERSECTS(actual_p.boundary, f.location) "
-                f"LEFT JOIN `{proj}.{ds}.stg_precincts_geo` decl_p "
-                f"ON decl_p.precinct_id = f.precinct_id "
-                f"WHERE f.precinct_id IS NOT NULL AND actual_p.precinct_id != f.precinct_id "
-                f"LIMIT 25"
-            ),
-        },
-        {
-            "naturalLanguageQuestion": (
-                "Classify a 15-row sample of recent multilingual guest feedback live using "
-                "BigQuery AI.CLASSIFY."
-            ),
-            "sqlQuery": (
-                f"SELECT feedback_id, precinct_id, language, rating, "
-                f"AI.CLASSIFY(feedback_text, ['transport_ferry','crowding_safety',"
-                f"'event_experience','pricing_value','food_dining','cleanliness_facilities',"
-                f"'staff_service','digital_ticketing'], connection_id => '{conn}', "
-                f"endpoint => '{gem}') AS category, feedback_text "
-                f"FROM (SELECT * FROM `{proj}.{ds}.vw_feedback_ai_sample` "
-                f"ORDER BY created_at DESC LIMIT 15)"
-            ),
-        },
-    ]
-
-    curated_ctx = {
-        "systemInstruction": curated_sys,
-        "options": common_opts,
-        "datasourceReferences": _tbl_refs(curated_tables),
-    }
-    live_ctx = {
-        "systemInstruction": live_sys,
-        "options": common_opts,
-        "exampleQueries": live_examples,
-        "datasourceReferences": _tbl_refs(live_tables),
-    }
-
-    agent_prefix = cfg.dataset_prefix.replace("_", "-").lower()
-    specs = [
-        (
-            f"{agent_prefix}-decision-simulator-agent",
-            {
-                "displayName": "BigQuery AI Decision & Simulation Agent (Curated Acts 1–8)",
-                "description": (
-                    "Executive Q&A over materialized act1_*–act8_* BigQuery AI tables "
-                    "(forecasts, ROI simulations, proposals, VoC, PDF risks, and geospatial)."
-                ),
-                "labels": {**cfg.labels, "variant": "curated"},
-                "dataAnalyticsAgent": {
-                    "stagingContext": curated_ctx,
-                    "publishedContext": curated_ctx,
-                },
-            },
-        ),
-        (
-            f"{agent_prefix}-live-explorer-agent",
-            {
-                "displayName": "BigQuery AI Live Explorer Agent (Raw Views · No Notebooks)",
-                "description": (
-                    "Pushes BQ CA live on base views with Python, TimesFM, GIS, and bounded AI.* "
-                    "SQL while enforcing explicit demo-truth boundaries (no act* tables)."
-                ),
-                "labels": {**cfg.labels, "variant": "live-explorer"},
-                "dataAnalyticsAgent": {"stagingContext": live_ctx, "publishedContext": live_ctx},
-            },
-        ),
-    ]
-
     provisioned: list[str] = []
-    for aid, payload in specs:
+    for spec in agent_specs:
+        aid = _bq_ca_agent_id(cfg, str(spec["suffix"]))
+        tbl_refs = [
+            {
+                "projectId": cfg.project_id,
+                "datasetId": cfg.dataset_id,
+                "tableId": str(t["id"]),
+                "schema": {"description": render_sql(str(t["description"]), variables)},
+            }
+            for t in (spec.get("tables") or [])
+        ]
+        ctx: dict[str, Any] = {
+            "systemInstruction": render_sql(str(spec["system_instruction"]), variables).strip(),
+            "options": common_opts,
+            "datasourceReferences": {"bq": {"tableReferences": tbl_refs}},
+        }
+        if spec.get("example_queries"):
+            ctx["exampleQueries"] = [
+                {
+                    "naturalLanguageQuestion": render_sql(str(eq["question"]), variables),
+                    "sqlQuery": render_sql(str(eq["sql"]), variables),
+                }
+                for eq in spec["example_queries"]
+            ]
+        payload = {
+            "displayName": str(spec["display_name"]),
+            "description": str(spec["description"]),
+            "labels": {**cfg.labels, "variant": str(spec.get("variant", "default"))},
+            "dataAnalyticsAgent": {"stagingContext": ctx, "publishedContext": ctx},
+        }
         print(f"[run] Ensuring BQ CA Data Agent: {aid}")
-        code, resp = _dataplex_req(
-            token, proj, "POST", f"{base}/dataAgents:createSync?dataAgentId={aid}", payload
+        code, resp = _gcp_rest_req(
+            token,
+            cfg.project_id,
+            "POST",
+            f"{base}/dataAgents:createSync?dataAgentId={aid}",
+            payload,
         )
         if code == 409:
-            code, resp = _dataplex_req(
+            code, resp = _gcp_rest_req(
                 token,
-                proj,
+                cfg.project_id,
                 "PATCH",
                 f"{base}/dataAgents/{aid}:updateSync"
                 "?updateMask=displayName,description,labels,dataAnalyticsAgent",
@@ -1475,8 +1379,8 @@ def cmd_run(
     bq = _bq_client(cfg)
     executed: list[dict[str, Any]] = []
 
-    selected = set(acts) if acts is not None else None
-    skip_sql = selected == {"none"} or selected == set()
+    selected = {a.lower() for a in acts} if acts is not None else None
+    skip_sql = selected == {"none"}
 
     # Engine setup (remote model for AI.GENERATE_TABLE)
     engine_sql = render_sql(
@@ -1489,7 +1393,7 @@ def cmd_run(
     embed_info: dict[str, Any] | None = None
     for act in manifest.get("acts", []):
         aid = act["id"]
-        if skip_sql or (selected is not None and aid not in selected):
+        if skip_sql or (selected is not None and aid.lower() not in selected):
             continue
         sql_path = pack_dir / "sql" / act["file"]
         sql = render_sql(sql_path.read_text(encoding="utf-8"), variables)

@@ -103,7 +103,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="Run BigQuery AI/ML/Geo SQL acts")
     _add_common_flags(p_run)
-    p_run.add_argument("--acts", help="Comma-separated act IDs (e.g. 00_setup,01_forecast)")
+    p_run.add_argument(
+        "--acts",
+        help="Comma-separated act IDs (e.g. 00_setup,01_forecast) or 'none' for scan/agent refresh",
+    )
     p_run.add_argument("--schema-map", type=Path, help="Schema map if extra_regressors were used")
     p_run.add_argument("--dry-run", action="store_true")
 
@@ -140,7 +143,8 @@ def main(argv: list[str] | None = None) -> int:
             cfg, data_dir=args.data_dir, schema_map_path=args.schema_map, dry_run=args.dry_run
         )
     elif args.command == "run":
-        act_list = [a.strip() for a in args.acts.split(",") if a.strip()] if args.acts else None
+        raw_acts = [a.strip() for a in args.acts.split(",") if a.strip()] if args.acts else None
+        act_list = raw_acts if raw_acts else None
         res = cmd_run(cfg, acts=act_list, schema_map_path=args.schema_map, dry_run=args.dry_run)
     elif args.command == "verify":
         res = cmd_verify(cfg, zero_cost=args.zero_cost)

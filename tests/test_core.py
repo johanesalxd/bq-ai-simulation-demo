@@ -888,8 +888,8 @@ def test_knowledge_catalog_publishes_and_labels_ui() -> None:
         return 200, {"done": True}
 
     with (
-        patch("bqsim.ops._dataplex_token", return_value="fake-tok"),
-        patch("bqsim.ops._dataplex_req", side_effect=_fake_req),
+        patch("bqsim.ops._gcp_token", return_value="fake-tok"),
+        patch("bqsim.ops._gcp_rest_req", side_effect=_fake_req),
         patch("bqsim.ops._wait_dataplex_lro", return_value=True) as mock_wait,
     ):
         created = _run_knowledge_catalog_scans(mock_bq, cfg, ["act2_scenario_roi"])
@@ -916,12 +916,17 @@ def test_knowledge_catalog_publishes_and_labels_ui() -> None:
 
 
 def test_bq_ca_dual_agents_and_teardown() -> None:
-    cfg = DemoConfig(project_id="valid-proj-123", dataset_prefix="team_a", with_bq_ca=True)
+    cfg = DemoConfig(
+        project_id="valid-proj-123",
+        dataset_prefix="team",
+        with_bq_ca=True,
+        repo_root=REPO_ROOT,
+    )
     calls: list[tuple[str, str, dict | None]] = []
 
     def _fake_req(_tok: str, _proj: str, method: str, url: str, body: dict | None = None):
         calls.append((method, url, body))
-        if method == "POST" and "dataAgentId=team-a-decision-simulator-agent" in url:
+        if method == "POST" and "dataAgentId=team-decision-simulator-agent" in url:
             return 409, {"error": "ALREADY_EXISTS"}
         if method == "GET" and url.endswith("/dataAgents"):
             return 200, {
@@ -931,39 +936,81 @@ def test_bq_ca_dual_agents_and_teardown() -> None:
                             "projects/valid-proj-123/locations/global/dataAgents/"
                             "team-a-live-explorer-agent"
                         ),
-                        "labels": {"demo": "bq-ai-simulation"},
+                        "labels": {"demo": "bq-ai-simulation", "pack": "resort-campaigns"},
                     },
                     {
-                        "name": "projects/valid-proj-123/locations/global/dataAgents/other-agent",
-                        "labels": {"demo": "bq-ai-simulation"},
+                        "name": (
+                            "projects/valid-proj-123/locations/global/dataAgents/"
+                            "team-live-explorer-agent"
+                        ),
+                        "labels": {"demo": "bq-ai-simulation", "pack": "other-pack"},
+                    },
+                ],
+                "nextPageToken": "p2",
+            }
+        if method == "GET" and "pageToken=p2" in url:
+            return 200, {
+                "dataAgents": [
+                    {
+                        "name": (
+                            "projects/valid-proj-123/locations/global/dataAgents/"
+                            "team-live-explorer-agent"
+                        ),
+                        "labels": {"demo": "bq-ai-simulation", "pack": "resort-campaigns"},
                     },
                 ]
             }
         return 200, {"name": "ok"}
 
     with (
-        patch("bqsim.ops._dataplex_token", return_value="tok"),
-        patch("bqsim.ops._dataplex_req", side_effect=_fake_req),
+        patch("bqsim.ops._gcp_token", return_value="tok"),
+        patch("bqsim.ops._gcp_rest_req", side_effect=_fake_req),
     ):
         agents = _ensure_bq_ca_agents(cfg)
         inv = {s.kind: s for s in build_inventory(cfg, project_number="123456789")}
         assert inv["bq_ca_agents"].exists() is True
         inv["bq_ca_agents"].delete()
 
-    assert agents == ["team-a-decision-simulator-agent", "team-a-live-explorer-agent"]
+    assert agents == ["team-decision-simulator-agent", "team-live-explorer-agent"]
     assert any(
-        m == "PATCH" and "team-a-decision-simulator-agent:updateSync" in u for m, u, _ in calls
+        m == "PATCH" and "team-decision-simulator-agent:updateSync" in u for m, u, _ in calls
     )
-    # Live explorer agent attaches zero act* tables and keeps MODEL_UNSPECIFIED for Thinking mode
+    # Live explorer agent attaches zero act* tables, avoids DP-1 jargon, keeps MODEL_UNSPECIFIED
     live_payload = next(
-        b for m, u, b in calls if m == "POST" and "team-a-live-explorer-agent" in u and b
+        b for m, u, b in calls if m == "POST" and "team-live-explorer-agent" in u and b
     )
     pub = live_payload["dataAnalyticsAgent"]["publishedContext"]
     tbl_ids = [t["tableId"] for t in pub["datasourceReferences"]["bq"]["tableReferences"]]
     assert not any(tid.startswith("act") for tid in tbl_ids)
+    assert "DP-1" not in pub["systemInstruction"]
     assert pub["options"]["model"] == "MODEL_UNSPECIFIED"
     assert pub["options"]["analysis"]["python"]["enabled"] is True
     assert len(pub["exampleQueries"]) >= 3
-    # Scoped teardown only deletes matching prefix+label agent
+    # Scoped exact-ID + pack-label teardown skips team-a-* and other-pack across pages
     deletes = [u for m, u, _ in calls if m == "POST" and ":deleteSync" in u]
-    assert len(deletes) == 1 and "team-a-live-explorer-agent:deleteSync" in deletes[0]
+    assert len(deletes) == 1 and "team-live-explorer-agent:deleteSync" in deletes[0]
+
+
+def test_bq_ca_fail_closed_and_missing_pack_agents() -> None:
+    cfg = DemoConfig(project_id="valid-proj-123", with_bq_ca=True, repo_root=REPO_ROOT)
+    # Fail closed on HTTP 500
+    with (
+        patch("bqsim.ops._gcp_token", return_value="tok"),
+        patch("bqsim.ops._gcp_rest_req", return_value=(500, {"error": "INTERNAL"})),
+    ):
+        inv = {s.kind: s for s in build_inventory(cfg, project_number="123456789")}
+        assert inv["bq_ca_agents"].exists() is True
+
+    # Disabled API cleanly reports False so SG-only projects pass verify --zero-cost
+    with (
+        patch("bqsim.ops._gcp_token", return_value="tok"),
+        patch("bqsim.ops._gcp_rest_req", return_value=(403, {"error": "SERVICE_DISABLED"})),
+    ):
+        inv = {s.kind: s for s in build_inventory(cfg, project_number="123456789")}
+        assert inv["bq_ca_agents"].exists() is False
+
+    # Pack without bq_ca_agents.yaml skips cleanly
+    other_cfg = DemoConfig(
+        project_id="valid-proj-123", pack="urban_geospatial", with_bq_ca=True, repo_root=REPO_ROOT
+    )
+    assert _ensure_bq_ca_agents(other_cfg) == []
