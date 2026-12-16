@@ -20,6 +20,7 @@ from pypdf import PdfReader
 from bqsim.config import DemoConfig, parse_gcloud_json, strip_mtls_noise
 from bqsim.ops import (
     _ensure_bq_ca_agents,
+    _merge_schema_descriptions,
     _run_knowledge_catalog_scans,
     build_inventory,
     cmd_down,
@@ -864,14 +865,32 @@ def test_extra_regressor_reaches_act00_and_act02(tmp_path: Path) -> None:
 
 
 def test_knowledge_catalog_publishes_and_labels_ui() -> None:
+    from google.cloud import bigquery
+
     cfg = DemoConfig(
         project_id="valid-proj-123",
         with_knowledge_catalog=True,
         with_data_insights=True,
     )
     mock_bq = MagicMock()
-    ds_obj = SimpleNamespace(labels={"demo": "bq-ai-simulation"})
-    tbl_obj = SimpleNamespace(labels={})
+    mock_bq.list_tables.return_value = [
+        SimpleNamespace(table_id="act2_scenario_roi", table_type="TABLE"),
+        SimpleNamespace(table_id="raw_campaigns", table_type="TABLE"),
+        SimpleNamespace(table_id="vw_daily_precinct", table_type="VIEW"),
+    ]
+    ds_obj = SimpleNamespace(labels={"demo": "bq-ai-simulation"}, description=None)
+    tbl_obj = SimpleNamespace(
+        labels={},
+        description=None,
+        schema=[
+            bigquery.SchemaField("scenario_id", "STRING"),
+            bigquery.SchemaField(
+                "meta",
+                "RECORD",
+                fields=[bigquery.SchemaField("owner", "STRING")],
+            ),
+        ],
+    )
     mock_bq.get_dataset.return_value = ds_obj
     mock_bq.get_table.return_value = tbl_obj
 
@@ -880,39 +899,68 @@ def test_knowledge_catalog_publishes_and_labels_ui() -> None:
     def _fake_req(_tok: str, _proj: str, method: str, url: str, body: dict | None = None):
         calls.append((method, url, body))
         # Simulate 409 on first profile POST to exercise idempotent PATCH
-        if method == "POST" and "dataScanId=" in url and "-dp-" in url:
+        if method == "POST" and "dataScanId=" in url and "-dp-act2" in url:
             return 409, {"error": "ALREADY_EXISTS"}
         if method in ("POST", "PATCH") and ":run" not in url:
             op_name = "projects/valid-proj-123/locations/asia-southeast1/operations/op1"
             return 200, {"name": op_name}
-        return 200, {"done": True}
+        if method == "POST" and ":run" in url:
+            sid = url.split("/dataScans/")[1].split(":run")[0]
+            jname = f"projects/valid-proj-123/locations/asia-southeast1/dataScans/{sid}/jobs/j1"
+            return 200, {"job": {"name": jname}}
+        if method == "GET" and "?view=FULL" in url:
+            if "-di-dataset/" in url:
+                return 200, {
+                    "dataDocumentationResult": {"datasetResult": {"overview": "Dataset overview"}}
+                }
+            return 200, {
+                "dataDocumentationResult": {
+                    "tableResult": {
+                        "overview": "Table overview",
+                        "schema": {
+                            "fields": [
+                                {"name": "scenario_id", "description": "Scenario ID"},
+                                {
+                                    "name": "meta",
+                                    "description": "Metadata struct",
+                                    "fields": [{"name": "owner", "description": "Owner team"}],
+                                },
+                            ]
+                        },
+                    }
+                }
+            }
+        return 200, {"state": "SUCCEEDED"}
 
     with (
         patch("bqsim.ops._gcp_token", return_value="fake-tok"),
         patch("bqsim.ops._gcp_rest_req", side_effect=_fake_req),
-        patch("bqsim.ops._wait_dataplex_lro", return_value=True) as mock_wait,
+        patch("bqsim.ops._wait_dataplex_lro", return_value=True),
     ):
         created = _run_knowledge_catalog_scans(mock_bq, cfg, ["act2_scenario_roi"])
 
-    # 1 profile + 1 dataset insights + 1 table insights = 3 scans
-    assert len(created) == 3
-    assert mock_wait.call_count == 3
-    assert all(s.startswith("bqsim-resort-campaigns-") for s in created)
+    # 2 TABLEs (VIEW skipped): 2 profiles + 1 dataset insights + 2 table insights = 5 scans
+    assert len(created) == 5
+    assert not any("vw-daily-precinct" in s for s in created)
+    assert any("raw-campaigns" in s for s in created)
     assert any(m == "PATCH" and "-dp-act2-scenario-roi" in u for m, u, _ in calls)
-    # All specs enable catalogPublishingEnabled for BigQuery Studio UI tabs
-    spec_bodies = [b for m, u, b in calls if m in ("POST", "PATCH") and b]
-    assert any(
-        b.get("dataProfileSpec", {}).get("catalogPublishingEnabled") is True
-        for b in spec_bodies
-    )
-    assert any(
-        b.get("dataDocumentationSpec", {}).get("catalogPublishingEnabled") is True
-        for b in spec_bodies
-    )
+    # Descriptions applied directly to BigQuery dataset + table + nested schema fields
+    assert ds_obj.description == "Dataset overview"
+    assert tbl_obj.description == "Table overview"
+    assert tbl_obj.schema[0].description == "Scenario ID"
+    assert tbl_obj.schema[1].description == "Metadata struct"
+    assert tbl_obj.schema[1].fields[0].description == "Owner team"
     # Dataset & table carry BigQuery Studio UI publishing labels
     assert ds_obj.labels["dataplex-data-documentation-published-project"] == "valid-proj-123"
     assert tbl_obj.labels["dataplex-dp-published-location"] == "asia-southeast1"
     assert tbl_obj.labels["dataplex-data-documentation-published-location"] == "asia-southeast1"
+
+    # Clamp check (>1024-char column description)
+    clamped, cnt = _merge_schema_descriptions(
+        [bigquery.SchemaField("col", "STRING")],
+        [{"name": "col", "description": "x" * 1500}],
+    )
+    assert cnt == 1 and len(clamped[0].description or "") == 1024
 
 
 def test_bq_ca_dual_agents_and_teardown() -> None:

@@ -39,7 +39,7 @@ uv run python scripts/demo_cli.py up
 uv run python scripts/demo_cli.py run
 uv run python scripts/demo_cli.py verify
 
-# 2. Full sandbox showcase (adds 19 BigQuery Studio Profile/Insights UI scans + 2 BQ CA Data Agents)
+# 2. Full sandbox showcase (adds all-table Studio Profile/Insights + auto-applied descriptions + 2 BQ CA Agents)
 uv run python scripts/demo_cli.py preflight --with-knowledge-catalog --with-data-insights --with-bq-ca
 uv run python scripts/demo_cli.py run \
   --with-knowledge-catalog --with-data-insights --with-bq-ca
@@ -51,7 +51,7 @@ uv run python scripts/demo_cli.py run --acts none \
 
 ### BigQuery Studio UI Tabs & Dual BQ CA Agents
 
-- **Data profile & Insights tabs (`--with-knowledge-catalog --with-data-insights`):** Creates 19 catalog-published Dataplex DataScans (`9` Data Profiles + `1` Dataset Insights relationship graph + `9` Table Insights across `showcase_tables`) and attaches `dataplex-*-published-*` BigQuery labels automatically so BigQuery Studio UI tabs populate on first open. *(Re-running SQL acts alone replaces tables and clears table labels; append `--acts none --with-knowledge-catalog --with-data-insights` to re-attach.)*
+- **Data profile, Insights & auto-applied descriptions (`--with-knowledge-catalog --with-data-insights`):** Dynamically discovers every BigQuery `TABLE` in the dataset (26 tables in `resort_campaigns`: `raw_*`, `sim_scenarios`, and all `act1_*`–`act8_*`; logical `VIEW`s are platform-excluded from Dataplex DataScans), runs Data Profiles first so Gemini grounds insights on real statistics, attaches `dataplex-*-published-*` BigQuery Studio UI labels, and automatically writes Gemini's dataset overview, table descriptions, and column descriptions directly to BigQuery Details & Schema metadata (equivalent to clicking *Save to details* + *Save to schema*). *(Re-running SQL acts alone replaces tables and clears table labels/descriptions; append `--acts none --with-knowledge-catalog --with-data-insights` to re-apply.)*
 - **Dual Conversational Analytics Data Agents (`--with-bq-ca`):** Provisions two complementary agents in BigQuery Studio (both use `python.enabled=true`, `10 GiB` query cap, and default model supporting **Thinking mode**—toggle **Thinking** in BigQuery Studio UI for complex prompts):
   1. `bqsim-decision-simulator-agent` (**Curated Acts 1–8**): Grounded strictly on the 12 materialized `act1_*`–`act8_*` tables for fast, reproducible executive readouts.
   2. `bqsim-live-explorer-agent` (**Raw Views · No Notebooks**): Attached only to base staging/modeling views (zero `act*` tables) with explicit demo-truth system instructions—runs live `AI.FORECAST`, GIS `ST_*`, prompt-capped `LIMIT 20` `AI.*` (hard-capped at `250` rows by `vw_feedback_ai_sample`), and exploratory Python what-if estimates while noting BQ CA's read-only platform boundary (no `CREATE MODEL` DDL) and refusing raw GCS PDF guessing.
@@ -87,8 +87,8 @@ All core datasets, GCS PDFs, Cloud Resource Connections, TimesFM 2.5, `gemini-3.
 | Mode / Flag | Scope & Residency | Cost / Behavior | Docs |
 | :--- | :--- | :--- | :--- |
 | Default (`preflight`/`up`/`run`) | Core Acts 1–8 pinned to `asia-southeast1` | On-demand BQ + regional Vertex AI; `$0/hr` idle | [Programmatic Analysis](https://docs.cloud.google.com/bigquery/docs/programmatic-analysis) |
-| `--with-knowledge-catalog` | Knowledge Catalog Data Profiling across all `showcase_tables` (SG GA) | Publishes + labels BigQuery Studio **Data profile** tab (supports `--acts none`) | [Data Profiling](https://docs.cloud.google.com/knowledge-catalog/docs/data-profiling-overview) |
-| `--with-data-insights` | Opt-in Dataset + Table Data Insights across all `showcase_tables` | Publishes + labels BigQuery Studio **Insights** tabs (global Gemini outside US/EU today) | [Data Insights](https://docs.cloud.google.com/bigquery/docs/data-insights) |
+| `--with-knowledge-catalog` | Knowledge Catalog Data Profiling across all dataset `TABLE`s (SG GA) | Publishes + labels BigQuery Studio **Data profile** tab (supports `--acts none`) | [Data Profiling](https://docs.cloud.google.com/knowledge-catalog/docs/data-profiling-overview) |
+| `--with-data-insights` | Opt-in Dataset + all-table Data Insights + auto-applied Details/Schema descriptions | Publishes + labels Studio **Insights** tabs and saves Gemini descriptions to BQ metadata (global Gemini outside US/EU today) | [Data Insights](https://docs.cloud.google.com/bigquery/docs/data-insights) |
 | `--with-bq-ca` | Provisions 2 BQ CA Data Agents (`decision-simulator` + `live-explorer`) | Global outside US/EU today; 1:1 deleted by `down` | [Conversational Analytics](https://docs.cloud.google.com/bigquery/docs/conversational-analytics) |
 | `--with-reservation` / `--with-colab-runtime` | Opt-in `0->50` Enterprise slots / Colab runtime template | Auto-scales to `0`; 1:1 deleted by `down` | — |
 

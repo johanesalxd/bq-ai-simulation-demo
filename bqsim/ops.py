@@ -1100,73 +1100,159 @@ def _attach_bq_publish_labels(
         return False
 
 
-def _run_knowledge_catalog_scans(
+def _discover_dataset_tables(
+    bq: bigquery.Client, cfg: DemoConfig, fallback: list[str]
+) -> list[str]:
+    """List all standard BigQuery TABLEs in the demo dataset (Dataplex scans exclude VIEWs)."""
+    try:
+        items = list(bq.list_tables(f"{cfg.project_id}.{cfg.dataset_id}"))
+        tables = sorted(
+            str(t.table_id) for t in items if getattr(t, "table_type", None) == "TABLE"
+        )
+        return tables or list(fallback)
+    except Exception:
+        return list(fallback)
+
+
+def _merge_schema_descriptions(
+    schema: list[bigquery.SchemaField],
+    doc_fields: list[dict[str, Any]],
+) -> tuple[list[bigquery.SchemaField], int]:
+    """Recursively apply Dataplex Data Documentation column descriptions onto BQ SchemaFields."""
+    by_name = {
+        str(f.get("name", "")).lower(): f
+        for f in doc_fields
+        if isinstance(f, dict) and f.get("name")
+    }
+    updated_count = 0
+
+    def _walk(
+        api_fields: list[dict[str, Any]], lookup: dict[str, dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        nonlocal updated_count
+        out: list[dict[str, Any]] = []
+        for f in api_fields:
+            fcopy = dict(f)
+            match = lookup.get(str(fcopy.get("name", "")).lower())
+            if match:
+                desc = str(match.get("description") or "").strip()
+                if desc:
+                    fcopy["description"] = desc[:1024]
+                    updated_count += 1
+                sub_docs = match.get("fields") or []
+                if fcopy.get("fields") and sub_docs:
+                    sub_lookup = {
+                        str(sf.get("name", "")).lower(): sf
+                        for sf in sub_docs
+                        if isinstance(sf, dict) and sf.get("name")
+                    }
+                    fcopy["fields"] = _walk(list(fcopy["fields"]), sub_lookup)
+            out.append(fcopy)
+        return out
+
+    merged_api = _walk([sf.to_api_repr() for sf in schema], by_name)
+    return [bigquery.SchemaField.from_api_repr(f) for f in merged_api], updated_count
+
+
+def _wait_dataplex_jobs(
+    project_id: str,
+    jobs: list[tuple[str, str | None, str]],
+    *,
+    timeout_sec: int = 420,
+) -> dict[str, str]:
+    """Poll triggered Dataplex DataScan jobs concurrently until terminal state."""
+    pending = {job_name: (sid, tbl) for sid, tbl, job_name in jobs if job_name}
+    states: dict[str, str] = {}
+    if not pending:
+        return states
+    token = _gcp_token()
+    token_ts = time.monotonic()
+    deadline = time.monotonic() + timeout_sec
+    while pending and time.monotonic() < deadline:
+        if time.monotonic() - token_ts > 2400:
+            token = _gcp_token()
+            token_ts = time.monotonic()
+        for job_name in list(pending):
+            code, resp = _gcp_rest_req(
+                token, project_id, "GET", f"https://dataplex.googleapis.com/v1/{job_name}"
+            )
+            if code != 200:
+                continue
+            state = str(resp.get("state") or "")
+            if state in ("SUCCEEDED", "FAILED", "CANCELLED"):
+                states[job_name] = state
+                pending.pop(job_name, None)
+        if pending:
+            print(f"[run] Waiting on {len(pending)} Dataplex scan job(s)...")
+            time.sleep(8)
+    for job_name in pending:
+        states[job_name] = "TIMEOUT"
+    return states
+
+
+def _apply_data_documentation(
     bq: bigquery.Client,
     cfg: DemoConfig,
-    showcase_tables: list[str],
-) -> list[str]:
-    """Create, catalog-publish, label, and trigger Data Profile & optional Data Insights scans."""
-    token = _gcp_token()
-    scan_prefix = _resource_slug(cfg)[:48].rstrip("-")
-    base = f"https://dataplex.googleapis.com/v1/projects/{cfg.project_id}/locations/{cfg.region}"
-    ds_uri = f"//bigquery.googleapis.com/projects/{cfg.project_id}/datasets/{cfg.dataset_id}"
-
-    jobs: list[tuple[str, str, str, str | None, dict[str, Any]]] = []
-    if cfg.with_knowledge_catalog:
-        for tbl in showcase_tables:
-            sid = _make_scan_id(scan_prefix, "dp", tbl)
-            jobs.append(
-                (
-                    sid,
-                    "dataProfileSpec",
-                    "dataplex-dp-published",
-                    tbl,
-                    {
-                        "displayName": f"Data Profile: {tbl}",
-                        "labels": dict(cfg.labels),
-                        "data": {"resource": f"{ds_uri}/tables/{tbl}"},
-                        "executionSpec": {"trigger": {"onDemand": {}}},
-                        "dataProfileSpec": {"catalogPublishingEnabled": True},
-                    },
-                )
-            )
-    if cfg.with_data_insights:
-        # Note: BigQuery Data Insights uses global Gemini processing outside US/EU today
-        ds_sid = _make_scan_id(scan_prefix, "di", "dataset")
-        jobs.append(
-            (
-                ds_sid,
-                "dataDocumentationSpec",
-                "dataplex-data-documentation-published",
-                None,
-                {
-                    "displayName": f"Dataset Insights: {cfg.dataset_id}",
-                    "labels": dict(cfg.labels),
-                    "data": {"resource": ds_uri},
-                    "executionSpec": {"trigger": {"onDemand": {}}},
-                    "dataDocumentationSpec": {"catalogPublishingEnabled": True},
-                },
-            )
+    token: str,
+    job_name: str,
+    table_id: str | None,
+) -> dict[str, Any] | None:
+    """Copy Gemini Data Documentation overview + column descriptions into BigQuery metadata."""
+    code, full = _gcp_rest_req(
+        token, cfg.project_id, "GET", f"https://dataplex.googleapis.com/v1/{job_name}?view=FULL"
+    )
+    if code != 200:
+        print(
+            f"[run] Warning: failed to fetch FULL doc result for {job_name} (HTTP {code})",
+            file=sys.stderr,
         )
-        for tbl in showcase_tables:
-            sid = _make_scan_id(scan_prefix, "di", tbl)
-            jobs.append(
-                (
-                    sid,
-                    "dataDocumentationSpec",
-                    "dataplex-data-documentation-published",
-                    tbl,
-                    {
-                        "displayName": f"Table Insights: {tbl}",
-                        "labels": dict(cfg.labels),
-                        "data": {"resource": f"{ds_uri}/tables/{tbl}"},
-                        "executionSpec": {"trigger": {"onDemand": {}}},
-                        "dataDocumentationSpec": {"catalogPublishingEnabled": True},
-                    },
-                )
-            )
+        return None
+    dd = full.get("dataDocumentationResult") or {}
+    try:
+        if table_id is None:
+            overview = str((dd.get("datasetResult") or {}).get("overview") or "").strip()
+            if not overview:
+                return None
+            ds = bq.get_dataset(f"{cfg.project_id}.{cfg.dataset_id}")
+            ds.description = overview[:16384]
+            bq.update_dataset(ds, ["description"])
+            return {"target": cfg.dataset_id, "kind": "dataset", "columns_updated": 0}
 
-    # Submit all creates/patches up front so Dataplex LROs execute concurrently
+        tr = dd.get("tableResult") or {}
+        overview = str(tr.get("overview") or "").strip()
+        doc_fields = list((tr.get("schema") or {}).get("fields") or [])
+        if not overview and not doc_fields:
+            return None
+        tbl = bq.get_table(f"{cfg.project_id}.{cfg.dataset_id}.{table_id}")
+        fields_to_update: list[str] = []
+        if overview:
+            tbl.description = overview[:16384]
+            fields_to_update.append("description")
+        col_count = 0
+        if doc_fields and getattr(tbl, "schema", None):
+            merged_schema, col_count = _merge_schema_descriptions(list(tbl.schema), doc_fields)
+            if col_count > 0:
+                tbl.schema = merged_schema
+                fields_to_update.append("schema")
+        if fields_to_update:
+            bq.update_table(tbl, fields_to_update)
+        return {"target": table_id, "kind": "table", "columns_updated": col_count}
+    except Exception as exc:
+        print(
+            f"[run] Warning: applying descriptions to {table_id or cfg.dataset_id} failed: {exc}",
+            file=sys.stderr,
+        )
+        return None
+
+
+def _submit_and_run_scans(
+    bq: bigquery.Client,
+    cfg: DemoConfig,
+    token: str,
+    base: str,
+    jobs: list[tuple[str, str, str, str | None, dict[str, Any]]],
+) -> list[tuple[str, str | None, str]]:
+    """Create/patch scans concurrently, wait LROs, attach Studio UI labels, and trigger :run."""
     pending_ops: list[tuple[str, str, str | None, str | None]] = []
     for sid, spec_key, lbl_prefix, tbl, payload in jobs:
         print(f"[run] Ensuring catalog-published scan: {sid}")
@@ -1194,7 +1280,7 @@ def _run_knowledge_catalog_scans(
         )
         pending_ops.append((sid, lbl_prefix, tbl, op_name))
 
-    created: list[str] = []
+    triggered: list[tuple[str, str | None, str]] = []
     for sid, lbl_prefix, tbl, op_name in pending_ops:
         if op_name and not _wait_dataplex_lro(token, cfg.project_id, op_name):
             print(f"[run] Warning: datascan {sid} LRO failed/timed out", file=sys.stderr)
@@ -1203,16 +1289,109 @@ def _run_knowledge_catalog_scans(
             bq, cfg, label_prefix=lbl_prefix, scan_id=sid, table_id=tbl
         ):
             continue
-        rcode, rresp = _gcp_rest_req(
-            token, cfg.project_id, "POST", f"{base}/dataScans/{sid}:run", {}
-        )
+        rcode, rresp = 0, {}
+        for attempt in range(4):
+            rcode, rresp = _gcp_rest_req(
+                token, cfg.project_id, "POST", f"{base}/dataScans/{sid}:run", {}
+            )
+            if rcode != 429:
+                break
+            wait_s = 20 * (attempt + 1)
+            print(f"[run] Dataplex :run quota (429) on {sid}; retrying in {wait_s}s...")
+            time.sleep(wait_s)
         if rcode != 200:
             print(
                 f"[run] Warning: datascan {sid}:run failed (HTTP {rcode}): {rresp}",
                 file=sys.stderr,
             )
             continue
-        created.append(sid)
+        job_name = str((rresp.get("job") or {}).get("name") or "")
+        triggered.append((sid, tbl, job_name))
+    return triggered
+
+
+def _run_knowledge_catalog_scans(
+    bq: bigquery.Client,
+    cfg: DemoConfig,
+    showcase_tables: list[str],
+) -> list[str]:
+    """Catalog-publish, label, run, and auto-apply Profile & Insights across all tables."""
+    token = _gcp_token()
+    scan_prefix = _resource_slug(cfg)[:48].rstrip("-")
+    base = f"https://dataplex.googleapis.com/v1/projects/{cfg.project_id}/locations/{cfg.region}"
+    ds_uri = f"//bigquery.googleapis.com/projects/{cfg.project_id}/datasets/{cfg.dataset_id}"
+    target_tables = _discover_dataset_tables(bq, cfg, showcase_tables)
+
+    created: list[str] = []
+    if cfg.with_knowledge_catalog:
+        dp_jobs = [
+            (
+                _make_scan_id(scan_prefix, "dp", tbl),
+                "dataProfileSpec",
+                "dataplex-dp-published",
+                tbl,
+                {
+                    "displayName": f"Data Profile: {tbl}",
+                    "labels": dict(cfg.labels),
+                    "data": {"resource": f"{ds_uri}/tables/{tbl}"},
+                    "executionSpec": {"trigger": {"onDemand": {}}},
+                    "dataProfileSpec": {"catalogPublishingEnabled": True},
+                },
+            )
+            for tbl in target_tables
+        ]
+        dp_triggered = _submit_and_run_scans(bq, cfg, token, base, dp_jobs)
+        created.extend(sid for sid, _, _ in dp_triggered)
+        # Wait for Data Profiles before Data Insights so Gemini grounds descriptions on profiles
+        if cfg.with_data_insights and dp_triggered:
+            _wait_dataplex_jobs(cfg.project_id, dp_triggered)
+
+    if cfg.with_data_insights:
+        # Note: BigQuery Data Insights uses global Gemini processing outside US/EU today
+        di_jobs: list[tuple[str, str, str, str | None, dict[str, Any]]] = [
+            (
+                _make_scan_id(scan_prefix, "di", "dataset"),
+                "dataDocumentationSpec",
+                "dataplex-data-documentation-published",
+                None,
+                {
+                    "displayName": f"Dataset Insights: {cfg.dataset_id}",
+                    "labels": dict(cfg.labels),
+                    "data": {"resource": ds_uri},
+                    "executionSpec": {"trigger": {"onDemand": {}}},
+                    "dataDocumentationSpec": {"catalogPublishingEnabled": True},
+                },
+            )
+        ]
+        for tbl in target_tables:
+            di_jobs.append(
+                (
+                    _make_scan_id(scan_prefix, "di", tbl),
+                    "dataDocumentationSpec",
+                    "dataplex-data-documentation-published",
+                    tbl,
+                    {
+                        "displayName": f"Table Insights: {tbl}",
+                        "labels": dict(cfg.labels),
+                        "data": {"resource": f"{ds_uri}/tables/{tbl}"},
+                        "executionSpec": {"trigger": {"onDemand": {}}},
+                        "dataDocumentationSpec": {"catalogPublishingEnabled": True},
+                    },
+                )
+            )
+        token = _gcp_token()
+        di_triggered = _submit_and_run_scans(bq, cfg, token, base, di_jobs)
+        created.extend(sid for sid, _, _ in di_triggered)
+        states = _wait_dataplex_jobs(cfg.project_id, di_triggered)
+        token = _gcp_token()
+        applied = 0
+        for _sid, tbl, job_name in di_triggered:
+            if job_name and states.get(job_name) == "SUCCEEDED":
+                if _apply_data_documentation(bq, cfg, token, job_name, tbl):
+                    applied += 1
+        if applied:
+            print(f"[run] Applied Gemini descriptions to {applied} BigQuery dataset/table(s)")
+
     return created
 
 
