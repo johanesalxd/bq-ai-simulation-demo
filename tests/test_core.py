@@ -18,7 +18,13 @@ from google.api_core import exceptions as gexc
 from pypdf import PdfReader
 
 from bqsim.config import DemoConfig, parse_gcloud_json, strip_mtls_noise
-from bqsim.ops import _run_knowledge_catalog_scans, build_inventory, cmd_down, cmd_up
+from bqsim.ops import (
+    _ensure_bq_ca_agents,
+    _run_knowledge_catalog_scans,
+    build_inventory,
+    cmd_down,
+    cmd_up,
+)
 from bqsim.schema_map import (
     SchemaMap,
     generate_staging_view_sql,
@@ -593,6 +599,7 @@ def test_ops_inventory_parity_and_down_confirm() -> None:
         "bq_reservation",
         "colab_runtime",
         "kc_datascans",
+        "bq_ca_agents",
     ]
     for spec in inv:
         assert spec.name
@@ -906,3 +913,57 @@ def test_knowledge_catalog_publishes_and_labels_ui() -> None:
     assert ds_obj.labels["dataplex-data-documentation-published-project"] == "valid-proj-123"
     assert tbl_obj.labels["dataplex-dp-published-location"] == "asia-southeast1"
     assert tbl_obj.labels["dataplex-data-documentation-published-location"] == "asia-southeast1"
+
+
+def test_bq_ca_dual_agents_and_teardown() -> None:
+    cfg = DemoConfig(project_id="valid-proj-123", dataset_prefix="team_a", with_bq_ca=True)
+    calls: list[tuple[str, str, dict | None]] = []
+
+    def _fake_req(_tok: str, _proj: str, method: str, url: str, body: dict | None = None):
+        calls.append((method, url, body))
+        if method == "POST" and "dataAgentId=team-a-decision-simulator-agent" in url:
+            return 409, {"error": "ALREADY_EXISTS"}
+        if method == "GET" and url.endswith("/dataAgents"):
+            return 200, {
+                "dataAgents": [
+                    {
+                        "name": (
+                            "projects/valid-proj-123/locations/global/dataAgents/"
+                            "team-a-live-explorer-agent"
+                        ),
+                        "labels": {"demo": "bq-ai-simulation"},
+                    },
+                    {
+                        "name": "projects/valid-proj-123/locations/global/dataAgents/other-agent",
+                        "labels": {"demo": "bq-ai-simulation"},
+                    },
+                ]
+            }
+        return 200, {"name": "ok"}
+
+    with (
+        patch("bqsim.ops._dataplex_token", return_value="tok"),
+        patch("bqsim.ops._dataplex_req", side_effect=_fake_req),
+    ):
+        agents = _ensure_bq_ca_agents(cfg)
+        inv = {s.kind: s for s in build_inventory(cfg, project_number="123456789")}
+        assert inv["bq_ca_agents"].exists() is True
+        inv["bq_ca_agents"].delete()
+
+    assert agents == ["team-a-decision-simulator-agent", "team-a-live-explorer-agent"]
+    assert any(
+        m == "PATCH" and "team-a-decision-simulator-agent:updateSync" in u for m, u, _ in calls
+    )
+    # Live explorer agent attaches zero act* tables and keeps MODEL_UNSPECIFIED for Thinking mode
+    live_payload = next(
+        b for m, u, b in calls if m == "POST" and "team-a-live-explorer-agent" in u and b
+    )
+    pub = live_payload["dataAnalyticsAgent"]["publishedContext"]
+    tbl_ids = [t["tableId"] for t in pub["datasourceReferences"]["bq"]["tableReferences"]]
+    assert not any(tid.startswith("act") for tid in tbl_ids)
+    assert pub["options"]["model"] == "MODEL_UNSPECIFIED"
+    assert pub["options"]["analysis"]["python"]["enabled"] is True
+    assert len(pub["exampleQueries"]) >= 3
+    # Scoped teardown only deletes matching prefix+label agent
+    deletes = [u for m, u, _ in calls if m == "POST" and ":deleteSync" in u]
+    assert len(deletes) == 1 and "team-a-live-explorer-agent:deleteSync" in deletes[0]

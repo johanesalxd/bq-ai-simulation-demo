@@ -2,6 +2,12 @@
 
 Turnkey, single-region (`asia-southeast1`) BigQuery showcase demonstrating zero-shot forecasting, counterfactual campaign ROI simulation, explainable ML, multilingual VoC enrichment, autonomous vector search, multimodal PDF risk extraction, and geospatial analytics on an anonymized destination resort dataset (**Coralis Island Resort**).
 
+## TL;DR — 3-Step Pilot Path & Ownership Boundaries
+
+1. **Try the turnkey synthetic demo today (Data Analytics Specialist):** Deploy this repo as-is on a baseline GCP project (`$0/hr` idle) to explore all 8 BigQuery AI acts, notebooks, Knowledge Catalog UI tabs, and Conversational Analytics agents hands-on.
+2. **Customize to your data or schema (Data Analytics Specialist + Platform Architect):** Share either real CSV/Parquet exports (under NDA in your GCP tenant) or table schemas only (to tailor the synthetic generator) via one `schema_map.yaml` edit—while your **Platform Architect / IT team** owns the customer GCP project, landing zone, VPC-SC, and security controls.
+3. **Production / live system integration (Delivery Partner / Consulting — out of CE demo scope):** Live pipelines into existing warehouses (Snowflake/Iceberg), enterprise platforms, and production IaC hardening are scoped separately with a Delivery Partner or Consulting team.
+
 ## Architecture
 
 ```text
@@ -25,13 +31,30 @@ Forecasting & What-If (Acts 1-4)  Multimodal & Geo AI (Acts 5-8)   Optional Gove
 uv sync --extra notebooks          # installs CLI + bigframes/plotly for notebooks
 cp .env.example .env               # set BQSIM_PROJECT=<your-gcp-project-id>
 
+# 1. Strict Singapore-only baseline (Acts 1–8 pinned to asia-southeast1)
 uv run python scripts/demo_cli.py preflight
 uv run python scripts/demo_cli.py generate
 uv run python scripts/demo_cli.py up --dry-run
 uv run python scripts/demo_cli.py up
 uv run python scripts/demo_cli.py run
 uv run python scripts/demo_cli.py verify
+
+# 2. Full sandbox showcase (adds 19 BigQuery Studio Profile/Insights UI scans + 2 BQ CA Data Agents)
+uv run python scripts/demo_cli.py preflight --with-knowledge-catalog --with-data-insights --with-bq-ca
+uv run python scripts/demo_cli.py run \
+  --with-knowledge-catalog --with-data-insights --with-bq-ca
+
+# 3. Refresh/re-label Studio UI scans or BQ CA agents standalone (without re-running SQL acts)
+uv run python scripts/demo_cli.py run --acts none \
+  --with-knowledge-catalog --with-data-insights --with-bq-ca
 ```
+
+### BigQuery Studio UI Tabs & Dual BQ CA Agents
+
+- **Data profile & Insights tabs (`--with-knowledge-catalog --with-data-insights`):** Creates 19 catalog-published Dataplex DataScans (`9` Data Profiles + `1` Dataset Insights relationship graph + `9` Table Insights across `showcase_tables`) and attaches `dataplex-*-published-*` BigQuery labels automatically so BigQuery Studio UI tabs populate on first open. *(Re-running SQL acts alone replaces tables and clears table labels; append `--acts none --with-knowledge-catalog --with-data-insights` to re-attach.)*
+- **Dual Conversational Analytics Data Agents (`--with-bq-ca`):** Provisions two complementary agents in BigQuery Studio (both use `python.enabled=true`, `10 GiB` query cap, and default model supporting **Thinking mode**—toggle **Thinking** in BigQuery Studio UI for complex prompts):
+  1. `bqsim-decision-simulator-agent` (**Curated Acts 1–8**): Grounded strictly on the 12 materialized `act1_*`–`act8_*` tables for fast, reproducible executive readouts.
+  2. `bqsim-live-explorer-agent` (**Raw Views · No Notebooks**): Attached only to base staging/modeling views (zero `act*` tables) with explicit demo-truth system instructions—runs live `AI.FORECAST`, GIS `ST_*`, bounded `LIMIT 20` `AI.*`, and exploratory Python what-if estimates while transparently refusing `CREATE MODEL` DDL and raw GCS PDF guessing.
 
 ### Notebooks & Teardown
 
@@ -66,7 +89,7 @@ All core datasets, GCS PDFs, Cloud Resource Connections, TimesFM 2.5, `gemini-3.
 | Default (`preflight`/`up`/`run`) | Core Acts 1–8 pinned to `asia-southeast1` | On-demand BQ + regional Vertex AI; `$0/hr` idle | [Programmatic Analysis](https://docs.cloud.google.com/bigquery/docs/programmatic-analysis) |
 | `--with-knowledge-catalog` | Knowledge Catalog Data Profiling across all `showcase_tables` (SG GA) | Publishes + labels BigQuery Studio **Data profile** tab (supports `--acts none`) | [Data Profiling](https://docs.cloud.google.com/knowledge-catalog/docs/data-profiling-overview) |
 | `--with-data-insights` | Opt-in Dataset + Table Data Insights across all `showcase_tables` | Publishes + labels BigQuery Studio **Insights** tabs (global Gemini outside US/EU today) | [Data Insights](https://docs.cloud.google.com/bigquery/docs/data-insights) |
-| `--with-bq-ca` | Check/enable BigQuery Conversational Analytics API in preflight (used via Console) | Uses global processing outside US/EU today | [Conversational Analytics](https://docs.cloud.google.com/bigquery/docs/conversational-analytics) |
+| `--with-bq-ca` | Provisions 2 BQ CA Data Agents (`decision-simulator` + `live-explorer`) | Global outside US/EU today; 1:1 deleted by `down` | [Conversational Analytics](https://docs.cloud.google.com/bigquery/docs/conversational-analytics) |
 | `--with-reservation` / `--with-colab-runtime` | Opt-in `0->50` Enterprise slots / Colab runtime template | Auto-scales to `0`; 1:1 deleted by `down` | — |
 
 ## Extending & Swapping Data

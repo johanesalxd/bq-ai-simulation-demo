@@ -540,6 +540,50 @@ def build_inventory(
             return False
         return any(_is_demo_datascan(s) for s in (parse_gcloud_json(res.stdout) or []))
 
+    agent_prefix = cfg.dataset_prefix.replace("_", "-").lower()
+
+    def _is_demo_ca_agent(agent: dict[str, Any]) -> bool:
+        short = str(agent.get("name", "")).rsplit("/", 1)[-1]
+        labels = agent.get("labels") or {}
+        return (
+            short.startswith(f"{agent_prefix}-") and labels.get(DEMO_LABEL_KEY) == DEMO_LABEL_VAL
+        )
+
+    def _delete_bq_ca_agents() -> None:
+        if dry_run:
+            return
+        try:
+            tok = _dataplex_token()
+        except Exception:
+            return
+        base = (
+            f"https://geminidataanalytics.googleapis.com/v1beta/projects/"
+            f"{cfg.project_id}/locations/global"
+        )
+        code, resp = _dataplex_req(tok, cfg.project_id, "GET", f"{base}/dataAgents")
+        if code != 200:
+            return
+        for agent in resp.get("dataAgents", []):
+            if _is_demo_ca_agent(agent):
+                short = str(agent.get("name", "")).rsplit("/", 1)[-1]
+                _dataplex_req(
+                    tok, cfg.project_id, "POST", f"{base}/dataAgents/{short}:deleteSync", {}
+                )
+
+    def _bq_ca_agents_exist() -> bool:
+        try:
+            tok = _dataplex_token()
+        except Exception:
+            return False
+        base = (
+            f"https://geminidataanalytics.googleapis.com/v1beta/projects/"
+            f"{cfg.project_id}/locations/global"
+        )
+        code, resp = _dataplex_req(tok, cfg.project_id, "GET", f"{base}/dataAgents")
+        if code != 200:
+            return False
+        return any(_is_demo_ca_agent(a) for a in resp.get("dataAgents", []))
+
     return [
         ResourceSpec(
             "gcs_bucket", bucket_name, True, _create_bucket, _delete_bucket, _bucket_exists
@@ -581,6 +625,14 @@ def build_inventory(
             lambda: None,  # created during `run` once tables exist
             _delete_datascans,
             _datascans_exist,
+        ),
+        ResourceSpec(
+            "bq_ca_agents",
+            f"{agent_prefix}-*-agent",
+            cfg.with_bq_ca,
+            lambda: None,  # created during `run` once views/tables exist
+            _delete_bq_ca_agents,
+            _bq_ca_agents_exist,
         ),
     ]
 
@@ -1086,6 +1138,287 @@ def _run_knowledge_catalog_scans(
     return created
 
 
+def _ensure_bq_ca_agents(cfg: DemoConfig) -> list[str]:
+    """Create or update two BigQuery Conversational Analytics Data Agents (global endpoint).
+
+    1. Curated executive agent (`{prefix}-decision-simulator-agent`) over `act1_*`..`act8_*`.
+    2. Live raw-data explorer (`{prefix}-live-explorer-agent`) over base views with strict
+       demo-truth guardrails (no pre-computed `act*` tables).
+
+    Note: `options.model` stays `MODEL_UNSPECIFIED` (default) because `LATEST_GA_MODEL`
+    currently pins to Gemini 2.5 Flash and disables BigQuery Studio Thinking mode.
+    """
+    token = _dataplex_token()
+    base = (
+        f"https://geminidataanalytics.googleapis.com/v1beta/projects/"
+        f"{cfg.project_id}/locations/global"
+    )
+    proj, ds, conn = cfg.project_id, cfg.dataset_id, cfg.connection_ref
+    gem = cfg.gemini_endpoint
+
+    def _tbl_refs(items: list[tuple[str, str]]) -> dict[str, Any]:
+        return {
+            "bq": {
+                "tableReferences": [
+                    {
+                        "projectId": proj,
+                        "datasetId": ds,
+                        "tableId": tid,
+                        "schema": {"description": desc},
+                    }
+                    for tid, desc in items
+                ]
+            }
+        }
+
+    common_opts = {
+        "analysis": {"python": {"enabled": True}},
+        "datasource": {"bigQueryMaxBilledBytes": "10737418240"},
+        "model": "MODEL_UNSPECIFIED",
+    }
+
+    curated_tables = [
+        (
+            "act1_baseline_forecast",
+            "Act 1: TimesFM 2.5 31-day daily visitor forecast by precinct.",
+        ),
+        ("act1_anomalies", "Act 1: TimesFM 2.5 visitor anomalies (filter is_anomaly = TRUE)."),
+        (
+            "act2_scenario_roi",
+            "Act 2: 31-day campaign ROI (net_roi decimal; NULL payback = No payback).",
+        ),
+        ("act2_whatif_forecast", "Act 2: Daily visitor curves per scenario_id and precinct_id."),
+        (
+            "act3_proposal_predictions",
+            "Act 3: Boosted Tree predicted_roi and Shapley top_feature_attributions.",
+        ),
+        (
+            "act4_insights",
+            "Act 4: Contribution Analysis multi-dimensional YoY revenue uplift segments.",
+        ),
+        (
+            "act5_voc_enriched",
+            "Act 5: Multilingual VoC translated, classified, and urgency-scored.",
+        ),
+        ("act5_safety_alerts", "Act 5: High-priority safety/crowd alerts flagged via AI.IF."),
+        ("act5_complaint_actions", "Act 5: Structured owner_team and operational action plans."),
+        (
+            "act7_doc_risks",
+            "Act 7: Multimodal GCS PDF contract fees, risk flags, and recommendations.",
+        ),
+        (
+            "act8_precinct_geo_summary",
+            "Act 8: Precinct visitors, revenue, VoC friction, and 300m entry reports.",
+        ),
+        (
+            "act8_gps_mismatches",
+            "Act 8: Feedback rows where GPS falls outside the declared precinct polygon.",
+        ),
+    ]
+    curated_sys = (
+        "You are the Executive Decision & Simulation Analyst for the Coralis Island Resort "
+        "BigQuery AI Pilot (synthetic 2-year Singapore destination benchmark, currency SGD).\n\n"
+        "Rules:\n"
+        "1. Ground answers strictly in the attached act1_*–act8_* tables and label figures as "
+        "synthetic pilot benchmarks.\n"
+        "2. Format net_roi, predicted_roi, and baseline_roi as percentages (0.494 -> +49.4%) "
+        "and currency in SGD.\n"
+        "3. Treat NULL payback_day as 'No payback'.\n"
+        "4. Cross-act joins: join act3_proposal_predictions and act7_doc_risks on campaign_id; "
+        "join act8_precinct_geo_summary on precinct_id.\n"
+        "5. Filter act1_anomalies with WHERE is_anomaly = TRUE unless asked for all rows.\n"
+        "6. Keep executive summaries concise with clean comparison charts."
+    )
+
+    live_tables = [
+        (
+            "vw_daily_precinct",
+            "Modeling view: daily visitors, revenue_sgd, spend_k_sgd, partner_tier_index, "
+            "promo_discount_pct, flagship_flag, rain_index.",
+        ),
+        (
+            "vw_campaign_features",
+            "Modeling view: 220 COMPLETED historical campaigns and 6 PROPOSED rows "
+            "(status='PROPOSED') with budget, fees, roi_actual.",
+        ),
+        (
+            "stg_daily_performance",
+            "Staging view: granular daily visitors and revenue by precinct_id, origin_market, "
+            "channel, partner_tier, campaign_id.",
+        ),
+        (
+            "vw_feedback_ai_sample",
+            "Modeling view: multilingual guest feedback with feedback_text, language, rating, "
+            "location (GEOGRAPHY). Cap live AI.* SQL at LIMIT 20.",
+        ),
+        (
+            "stg_customer_feedback",
+            "Staging view: full guest feedback with rating, language, origin_market, "
+            "precinct_id, and GPS location (GEOGRAPHY).",
+        ),
+        (
+            "stg_precincts_geo",
+            "Staging view: 6 precincts with native GEOGRAPHY boundary polygons, centroid, "
+            "entry_point, area_sqm, capacity_daily.",
+        ),
+        (
+            "sim_scenarios",
+            "Counterfactual scenarios (S0_BASELINE, S1_FLAGSHIP_FESTIVAL, S2_TARGETED_GOLD, "
+            "S3_BLANKET_DISCOUNT).",
+        ),
+        (
+            "raw_campaign_docs",
+            "Metadata catalog of 6 partnership PDF filenames ONLY "
+            "(no PDF bytes/clauses; never guess contract terms).",
+        ),
+    ]
+    live_sys = (
+        "You are the Live Raw-Data Explorer Agent for the Coralis Island Resort BigQuery AI Pilot "
+        "(synthetic 2-year Singapore benchmark, currency SGD).\n\n"
+        "PURPOSE & DEMO-TRUTH BOUNDARIES:\n"
+        "You are connected ONLY to base staging/modeling views and raw metadata tables "
+        "(ZERO pre-computed act1_*–act8_* tables). Show how far BigQuery Conversational Analytics "
+        "goes live without notebooks while staying 100% honest about hard platform limits.\n\n"
+        "WHAT YOU CAN RUN LIVE (READ-ONLY SQL + PYTHON):\n"
+        f"1. Act 1 (TimesFM 2.5): Run AI.FORECAST and AI.DETECT_ANOMALIES directly in SELECT over "
+        f"`{proj}.{ds}.vw_daily_precinct`.\n"
+        "2. Acts 2 & 3 (Exploratory Python): Estimate scenario ROI or score PROPOSED campaigns in "
+        "Python over vw_daily_precinct + sim_scenarios / vw_campaign_features. ALWAYS include: "
+        "'Exploratory Python sandbox estimate — for production ARIMA_PLUS_XREG time-series "
+        "modeling or Boosted Tree Shapley attributions (ML.EXPLAIN_PREDICT), run the BigQuery ML "
+        "SQL pipeline / Notebook 1.'\n"
+        "3. Acts 4 & 8: Run SQL variance decompositions on stg_daily_performance and live "
+        "ST_INTERSECTS / ST_DWITHIN / ST_DISTANCE / S2_CELLIDFROMPOINT joins on stg_precincts_geo "
+        "+ stg_customer_feedback.\n"
+        f"4. Act 5 (Bounded Live VoC AI): Call AI.GENERATE / AI.CLASSIFY / AI.IF / AI.SCORE over "
+        f"vw_feedback_ai_sample using connection_id => '{conn}', endpoint => '{gem}', STRICTLY "
+        "capped at LIMIT 20 rows.\n\n"
+        "HARD LIMITS — ALWAYS STATE EXPLICITLY & NEVER FABRICATE:\n"
+        "1. No DDL / CREATE MODEL: You are read-only and cannot train/persist ARIMA_PLUS_XREG, "
+        "BOOSTED_TREE_REGRESSOR, CONTRIBUTION_ANALYSIS, or autonomous embedding tables (Act 6). "
+        "Point to `demo_cli.py run` and Notebooks 1–2.\n"
+        "2. No Binary GCS PDF Extraction (Act 7): raw_campaign_docs has filenames only — never "
+        "guess contract clauses or penalties. State that PDF extraction requires BigQuery "
+        "OBJ.MAKE_REF + AI.GENERATE in Notebook 2 / Act 7 (or the curated agent).\n"
+        "3. Residency Transparency: If asked about Singapore DP-1 residency, note that BQ CA runs "
+        "via the global endpoint outside US/EU today, whereas the BigQuery SQL pipeline and "
+        "Notebooks pin compute and Gemini calls strictly to asia-southeast1."
+    )
+    live_examples = [
+        {
+            "naturalLanguageQuestion": (
+                "Forecast daily visitors for the next 7 days by precinct using TimesFM 2.5 "
+                "directly on vw_daily_precinct."
+            ),
+            "sqlQuery": (
+                f"SELECT precinct_id, DATE(forecast_timestamp) AS forecast_date, "
+                f"ROUND(forecast_value, 1) AS forecast_visitors FROM AI.FORECAST("
+                f"(SELECT date_ts, precinct_id, visitors FROM `{proj}.{ds}.vw_daily_precinct`), "
+                f"data_col => 'visitors', timestamp_col => 'date_ts', id_cols => ['precinct_id'], "
+                f"model => 'TimesFM 2.5', horizon => 7, confidence_level => 0.9) "
+                f"ORDER BY forecast_date, precinct_id"
+            ),
+        },
+        {
+            "naturalLanguageQuestion": (
+                "Find GPS mismatches where guest feedback coordinates fall inside a different "
+                "precinct polygon than declared."
+            ),
+            "sqlQuery": (
+                f"SELECT f.feedback_id, f.precinct_id AS declared_precinct_id, "
+                f"actual_p.precinct_id AS gps_precinct_id, actual_p.precinct_name, "
+                f"ROUND(ST_DISTANCE(f.location, decl_p.centroid), 1) AS dist_m "
+                f"FROM `{proj}.{ds}.stg_customer_feedback` f "
+                f"JOIN `{proj}.{ds}.stg_precincts_geo` actual_p "
+                f"ON f.location IS NOT NULL AND ST_INTERSECTS(actual_p.boundary, f.location) "
+                f"LEFT JOIN `{proj}.{ds}.stg_precincts_geo` decl_p "
+                f"ON decl_p.precinct_id = f.precinct_id "
+                f"WHERE f.precinct_id IS NOT NULL AND actual_p.precinct_id != f.precinct_id "
+                f"LIMIT 25"
+            ),
+        },
+        {
+            "naturalLanguageQuestion": (
+                "Classify a 15-row sample of recent multilingual guest feedback live using "
+                "BigQuery AI.CLASSIFY."
+            ),
+            "sqlQuery": (
+                f"SELECT feedback_id, precinct_id, language, rating, "
+                f"AI.CLASSIFY(feedback_text, ['transport_ferry','crowding_safety',"
+                f"'event_experience','pricing_value','food_dining','cleanliness_facilities',"
+                f"'staff_service','digital_ticketing'], connection_id => '{conn}', "
+                f"endpoint => '{gem}') AS category, feedback_text "
+                f"FROM (SELECT * FROM `{proj}.{ds}.vw_feedback_ai_sample` "
+                f"ORDER BY created_at DESC LIMIT 15)"
+            ),
+        },
+    ]
+
+    curated_ctx = {
+        "systemInstruction": curated_sys,
+        "options": common_opts,
+        "datasourceReferences": _tbl_refs(curated_tables),
+    }
+    live_ctx = {
+        "systemInstruction": live_sys,
+        "options": common_opts,
+        "exampleQueries": live_examples,
+        "datasourceReferences": _tbl_refs(live_tables),
+    }
+
+    agent_prefix = cfg.dataset_prefix.replace("_", "-").lower()
+    specs = [
+        (
+            f"{agent_prefix}-decision-simulator-agent",
+            {
+                "displayName": "BigQuery AI Decision & Simulation Agent (Curated Acts 1–8)",
+                "description": (
+                    "Executive Q&A over materialized act1_*–act8_* BigQuery AI tables "
+                    "(forecasts, ROI simulations, proposals, VoC, PDF risks, and geospatial)."
+                ),
+                "labels": {**cfg.labels, "variant": "curated"},
+                "dataAnalyticsAgent": {
+                    "stagingContext": curated_ctx,
+                    "publishedContext": curated_ctx,
+                },
+            },
+        ),
+        (
+            f"{agent_prefix}-live-explorer-agent",
+            {
+                "displayName": "BigQuery AI Live Explorer Agent (Raw Views · No Notebooks)",
+                "description": (
+                    "Pushes BQ CA live on base views with Python, TimesFM, GIS, and bounded AI.* "
+                    "SQL while enforcing explicit demo-truth boundaries (no act* tables)."
+                ),
+                "labels": {**cfg.labels, "variant": "live-explorer"},
+                "dataAnalyticsAgent": {"stagingContext": live_ctx, "publishedContext": live_ctx},
+            },
+        ),
+    ]
+
+    provisioned: list[str] = []
+    for aid, payload in specs:
+        print(f"[run] Ensuring BQ CA Data Agent: {aid}")
+        code, resp = _dataplex_req(
+            token, proj, "POST", f"{base}/dataAgents:createSync?dataAgentId={aid}", payload
+        )
+        if code == 409:
+            code, resp = _dataplex_req(
+                token,
+                proj,
+                "PATCH",
+                f"{base}/dataAgents/{aid}:updateSync"
+                "?updateMask=displayName,description,labels,dataAnalyticsAgent",
+                payload,
+            )
+        if code not in (200, 201):
+            print(f"[run] Warning: BQ CA agent {aid} failed (HTTP {code}): {resp}", file=sys.stderr)
+            continue
+        provisioned.append(aid)
+    return provisioned
+
+
 def cmd_run(
     cfg: DemoConfig,
     *,
@@ -1182,12 +1515,17 @@ def cmd_run(
     if not dry_run and (cfg.with_knowledge_catalog or cfg.with_data_insights):
         scans = _run_knowledge_catalog_scans(bq, cfg, showcase_tables)
 
+    ca_agents = []
+    if not dry_run and cfg.with_bq_ca:
+        ca_agents = _ensure_bq_ca_agents(cfg)
+
     return {
         "ok": True,
         "executed": executed,
         "embeddings": embed_info,
         "knowledge_catalog_scans": scans,
         "bq_ca_enabled": cfg.with_bq_ca,
+        "bq_ca_agents": ca_agents,
     }
 
 
