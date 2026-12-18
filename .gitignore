@@ -9,6 +9,10 @@ agent-config.json
 data/generated/
 scratch/
 temp/
+.opus_evals/
+*.pem
+*.key
+*.tmp
 *.egg-info/
 dist/
 build/

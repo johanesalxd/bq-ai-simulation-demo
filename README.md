@@ -96,3 +96,4 @@ All core datasets, GCS PDFs, Cloud Resource Connections, TimesFM 2.5, `gemini-3.
 
 - **Bring Customer Data:** See [docs/customer-data-swap.md](docs/customer-data-swap.md) to map external CSV or Parquet schemas via `--data-dir` and `schema_map.yaml`.
 - **Add Domain Packs:** See [packs/urban_geospatial/README.md](packs/urban_geospatial/README.md) for the multi-pack plugin contract.
+- **Agent & Contributor Index:** See [AGENTS.md](AGENTS.md) and [docs/llms.txt](docs/llms.txt) for architecture invariants, verification commands, and fail-closed `hooks/pre-push` setup.

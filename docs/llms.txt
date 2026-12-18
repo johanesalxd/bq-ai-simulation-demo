@@ -1,0 +1,69 @@
+# BigQuery AI Simulation & Analytics Demo Index (`llms.txt`)
+
+> Public Apache-2.0 multi-pack BigQuery AI reference repo (`bqsim`). Read this index before scanning `bqsim/`, `packs/`, or `notebooks/`.
+
+## Architecture & Data Flow
+
+```text
+Synthetic or Customer CSV/Parquet + GCS PDFs (--data-dir + schema_map.yaml)
+  -> raw_* tables (landing)
+  -> stg_* views (compiled via bqsim/schema_map.py from pack.yaml contracts)
+  -> vw_* modeling views (00_setup.sql)
+  -> act1_*..act8_* materialized tables (asia-southeast1)
+  -> Optional: Knowledge Catalog Data Profile | Data Insights + BQ metadata | Dual BQ CA Agents | Notebooks NB1/NB2
+```
+
+- **Runtime state:** `up` writes non-secret `agent-config.json` (gitignored) consumed by notebooks and `verify`/`down`.
+- **Residency split:** Core Acts 1–8 (`TimesFM 2.5`, `ARIMA_PLUS_XREG`, `BOOSTED_TREE_REGRESSOR`, `CONTRIBUTION_ANALYSIS`, `gemini-3.5-flash`, `gemini-embedding-001`, `OBJ.MAKE_REF`, `ST_*`/`S2_*`) and `--with-knowledge-catalog` (Data Profile) pin strictly to `asia-southeast1` (`$0/hr` idle). `--with-data-insights` and `--with-bq-ca` process Gemini globally outside US/EU today and remain opt-in.
+
+## Core Modules & Entrypoints
+
+- `AGENTS.md` (with `GEMINI.md` and `CLAUDE.md` symlinks): Bootloader, public hygiene rules, invariants, and verification commands.
+- `bqsim/cli.py` (invoked via `scripts/demo_cli.py` or `bqsim`): Subcommands `packs`, `preflight`, `generate`, `up`, `run`, `verify`, `down`.
+- `bqsim/config.py`: `DemoConfig` loading `.env` / env vars (`BQSIM_*`), model allowlist/denylist, and region/pack defaults.
+- `bqsim/ops.py`: Turnkey 1:1 resource inventory, label-guarded provisioning & teardown (`down --confirm <project_id>`), SQL act runner (`--acts`), Dataplex all-table Data Profile / Data Insights + auto-applied BQ Details & Schema descriptions, and Dual BQ CA Data Agent provisioning.
+- `bqsim/schema_map.py`: Validates `schema_map.yaml` against `pack.yaml` entity contracts and compiles `stg_*` SQL views (with `extra_regressors` support).
+- `bqsim/pdf.py`: Generates synthetic campaign proposal PDFs for Act 7 multimodal extraction.
+- `sql/engine/00_engine_setup.sql`: Shared dataset bootstrap SQL executed ahead of pack acts.
+
+## CLI Quick Reference
+
+- `uv run python scripts/demo_cli.py packs` — List available domain packs and readiness status.
+- `uv run python scripts/demo_cli.py preflight [--with-knowledge-catalog] [--with-data-insights] [--with-bq-ca]` — Check APIs, auth, and regional prerequisites.
+- `uv run python scripts/demo_cli.py generate` — Generate synthetic CSVs and PDFs under `data/generated/<pack>/` (gitignored).
+- `uv run python scripts/demo_cli.py up [--dry-run] [--data-dir <dir>] [--schema-map <yaml>]` — Provision GCS bucket, BQ dataset, Cloud Resource Connection + IAM, load `raw_*`, compile `stg_*` views, write `agent-config.json`.
+- `uv run python scripts/demo_cli.py run [--acts <csv|none>] [--with-knowledge-catalog] [--with-data-insights] [--with-bq-ca] [--with-reservation] [--with-colab-runtime]` — Execute SQL acts and optional Studio governance/CA add-ons.
+- `uv run python scripts/demo_cli.py verify [--zero-cost]` — Validate `verify.yaml` assertions or verify zero residual billable resources after teardown.
+- `uv run python scripts/demo_cli.py down --confirm <project_id>` — Label-guarded 1:1 reverse-order cleanup of all provisioned resources.
+
+## Domain Packs (`packs/`)
+
+### `packs/resort_campaigns/` (`status: ready` — *Coralis Island Resort*)
+- `pack.yaml`: Entity contracts (`precincts_geo`, `campaigns`, `daily_performance`, `customer_feedback`, `campaign_docs`), ordered act manifest (`00_setup`–`08_geospatial`), and `showcase_tables`.
+- `schema_map.default.yaml`: Default column mapping from generated CSVs to `stg_*` views.
+- `scenarios.yaml`: Counterfactual marketing budget/discount scenarios for Act 2 (`sim_scenarios`).
+- `generator.py`: Deterministic synthetic data + 6 proposal PDFs (`PROP-01.pdf`..`PROP-06.pdf`).
+- `bq_ca_agents.yaml`: Dual BQ CA Data Agent specs (`bqsim-decision-simulator-agent` on 12 materialized `act*` tables; `bqsim-live-explorer-agent` on base staging/modeling views only; both use `options.model: MODEL_UNSPECIFIED` to preserve Thinking mode).
+- `verify.yaml`: Automated post-run row-count and sanity assertions across Acts 1–8.
+- `sql/` (10 scripts, 8 acts):
+  - `00_setup.sql`: Base modeling views (`vw_*`) and scenario table setup.
+  - `01_forecast_anomaly.sql`: Act 1 — `AI.FORECAST`, `AI.DETECT_ANOMALIES` (`act1_baseline_forecast`, `act1_anomalies`).
+  - `02_whatif_simulation.sql`: Act 2 — `ARIMA_PLUS_XREG`, `ML.EXPLAIN_FORECAST` (`act2_whatif_forecast`, `act2_scenario_roi`).
+  - `03_proposal_roi_explain.sql`: Act 3 — `BOOSTED_TREE_REGRESSOR`, `ML.EXPLAIN_PREDICT` (`act3_proposal_predictions`, `act3_global_explain`).
+  - `04_contribution_analysis.sql`: Act 4 — `CONTRIBUTION_ANALYSIS`, `ML.GET_INSIGHTS` (`act4_insights`).
+  - `05_voc_enrichment.sql`: Act 5 — `AI.GENERATE`, `AI.CLASSIFY`, `AI.IF`, `AI.SCORE`, `AI.GENERATE_TABLE` (`act5_voc_enriched`, `act5_safety_alerts`, `act5_complaint_actions`).
+  - `06_embeddings.sql` + `06b_semantic_search.sql`: Act 6 — Autonomous `AI.EMBED` (`wait_embeddings` hook) & `VECTOR_SEARCH` (`act6_voc_semantic`, `act6_semantic_matches`).
+  - `07_multimodal_docs.sql`: Act 7 — `AI.GENERATE` over GCS PDF `doc_ref` (`OBJ.MAKE_REF` in `pack.yaml`, `act7_doc_risks`).
+  - `08_geospatial.sql`: Act 8 — `ST_DWITHIN`, `ST_INTERSECTS`, `S2_CELLIDFROMPOINT` (`act8_precinct_geo_summary`, `act8_gps_mismatches`).
+
+### `packs/urban_geospatial/` (`status: stub`)
+- `pack.yaml` + `README.md`: Multi-pack plug-in blueprint (`stg_planning_zones`, `stg_facilities`, `stg_catchment_requests`) demonstrating how new industry packs extend `bqsim` without modifying core engine code.
+
+## Notebooks, Docs, Tests & Hygiene
+
+- `notebooks/01_campaign_simulation_and_forecasting.ipynb`: Acts 1–4 storybook with Plotly visuals and collapsible SQL blocks (output-free in git).
+- `notebooks/02_multimodal_voc_and_geospatial.ipynb`: Acts 5–8 storybook with live semantic search and geospatial visuals (output-free in git).
+- `docs/customer-data-swap.md`: Guide for mapping external customer CSV/Parquet files via `--data-dir` and `schema_map.yaml`.
+- `scripts/check_hygiene.py`: Layer 5 deterministic scanner (Layer 1 control-plane + `docs/llms.txt`, secrets, internal links, retired models, output-free notebooks, forbidden paths, optional/fail-closed external denylist, and `--check-ref`/`--base` commit-history scan).
+- `hooks/pre-push`: Fail-closed Git pre-push hook invoking `scripts/check_hygiene.py --require-denylist` (enable via `git config core.hooksPath hooks`).
+- `tests/test_core.py` & `.github/workflows/ci.yml`: Offline CI (`ruff`, `pytest`, `check_hygiene.py`).

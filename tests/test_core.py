@@ -770,34 +770,197 @@ def test_pack_sql_no_raw_refs_or_denylisted_models() -> None:
         assert not re.search(r"gemini-2\.5|text-embedding-005|TimesFM\s+3\.0", raw_text, re.I)
 
 
-def test_check_hygiene_zero_findings() -> None:
-    spec = importlib.util.spec_from_file_location(
-        "check_hygiene", REPO_ROOT / "scripts" / "check_hygiene.py"
-    )
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+def test_check_hygiene_zero_findings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("BQSIM_DENYLIST_FILE", raising=False)
+    monkeypatch.delenv("PUBLIC_HYGIENE_DENYLIST_FILE", raising=False)
+    mod = _load_hygiene_mod()
     # Ignore gitignored locally generated uv.lock if present
     findings = [f for f in mod.scan_repo(REPO_ROOT) if not f.startswith("uv.lock:")]
     assert findings == []
 
 
-def test_check_hygiene_rejects_tracked_sensitive_files(tmp_path: Path) -> None:
+def test_check_hygiene_rejects_tracked_sensitive_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("BQSIM_DENYLIST_FILE", raising=False)
+    monkeypatch.delenv("PUBLIC_HYGIENE_DENYLIST_FILE", raising=False)
+    mod = _load_hygiene_mod()
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / ".env").write_text("BQSIM_PROJECT=demo\n", encoding="utf-8")
+    (tmp_path / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (tmp_path / "data" / "generated").mkdir(parents=True)
+    (tmp_path / "data" / "generated" / "out.csv").write_text("a\n1\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "add", "-f", ".env", "uv.lock", "data/generated/out.csv"],
+        check=True,
+    )
+
+    findings = mod.scan_repo(tmp_path)
+    assert any(f.startswith(".env:") for f in findings)
+    assert any(f.startswith("uv.lock:") for f in findings)
+    assert any(f.startswith("data/generated/out.csv:") for f in findings)
+
+
+def _load_hygiene_mod():
     spec = importlib.util.spec_from_file_location(
         "check_hygiene", REPO_ROOT / "scripts" / "check_hygiene.py"
     )
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod
 
+
+def _seed_clean_git_repo(tmp_path: Path) -> None:
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
-    (tmp_path / ".env").write_text("BQSIM_PROJECT=demo\n", encoding="utf-8")
-    (tmp_path / "uv.lock").write_text("version = 1\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(tmp_path), "add", "-f", ".env", "uv.lock"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "Test User"], check=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "config", "user.email", "test@example.com"], check=True
+    )
+    (tmp_path / "AGENTS.md").write_text("# Demo\n\nClean repo.\n", encoding="utf-8")
+    (tmp_path / "GEMINI.md").symlink_to("AGENTS.md")
+    (tmp_path / "CLAUDE.md").symlink_to("AGENTS.md")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "llms.txt").write_text("# Index\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "add", "AGENTS.md", "GEMINI.md", "CLAUDE.md", "docs/llms.txt"],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-qm", "init"], check=True)
 
-    findings = mod.scan_repo(tmp_path)
-    assert any(f.startswith(".env:") for f in findings)
-    assert any(f.startswith("uv.lock:") for f in findings)
+
+def test_check_hygiene_control_plane_and_denylist(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("BQSIM_DENYLIST_FILE", raising=False)
+    monkeypatch.delenv("PUBLIC_HYGIENE_DENYLIST_FILE", raising=False)
+    mod = _load_hygiene_mod()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _seed_clean_git_repo(repo)
+
+    # Clean repo passes with valid external denylist (outside repo) and .env.example
+    (repo / ".env.example").write_text("BQSIM_PROJECT=example-project-id\n", encoding="utf-8")
+    denylist = tmp_path / "external.regex"
+    denylist.write_text(
+        "# allow: secret_allowed\n# allow: code\nsecret_[a-z]+\ncodename\n", encoding="utf-8"
+    )
+    assert mod.scan_repo(repo, denylist_path=str(denylist), require_denylist=True) == []
+
+    # Fail closed on missing or empty denylist (both required and explicit-non-required)
+    assert mod.scan_repo(
+        repo, denylist_path=str(tmp_path / "missing.regex"), require_denylist=True
+    )
+    empty_deny = tmp_path / "empty.regex"
+    empty_deny.write_text("# comments only\n", encoding="utf-8")
+    assert mod.scan_repo(repo, denylist_path=str(empty_deny), require_denylist=True)
+    assert mod.scan_repo(repo, denylist_path=str(empty_deny), require_denylist=False)
+
+    # Span-based allow: exact allowed span passes, partial prefix ('code' inside 'codename') fails
+    (repo / "notes.md").write_text(
+        "ok: secret_allowed\nbad: secret_token\nbad2: codename\n", encoding="utf-8"
+    )
+    findings = mod.scan_repo(repo, denylist_path=str(denylist), require_denylist=True)
+    assert any("notes.md:2: matched denylist:line-3" in f for f in findings)
+    assert any("notes.md:3: matched denylist:line-4" in f for f in findings)
+    assert all("secret_token" not in f for f in findings)
+    assert not any("notes.md:1:" in f for f in findings)
+
+    # Built-in shortlinks (including http(s)://, short/mixed case) and bare airlock domain
+    sample_lines = [
+        "https://" + "go" + "/foo",
+        "http://" + "go" + "/ab",
+        "go" + "/Foo",
+        "https://" + "cl" + "/1234567",
+        "http://" + "b" + "/123456789",
+        "uplink" + ".goog",
+        "https://example.com/" + "go" + "/public",
+    ]
+    (repo / "links.md").write_text("\n".join(sample_lines) + "\n", encoding="utf-8")
+    link_findings = mod.scan_repo(repo, denylist_path=str(denylist), require_denylist=True)
+    for ln in (1, 2, 3, 4, 5):
+        assert any(f"links.md:{ln}: matched internal_shortlink" in f for f in link_findings)
+    assert any("links.md:6: matched airlock_url" in f for f in link_findings)
+    assert not any("links.md:7:" in f for f in link_findings)
+
+    # Control-plane violations: >80 line AGENTS.md and broken symlink
+    (repo / "AGENTS.md").write_text("line\n" * 85, encoding="utf-8")
+    (repo / "CLAUDE.md").unlink()
+    (repo / "CLAUDE.md").write_text("not a symlink\n", encoding="utf-8")
+    cp_findings = mod.check_control_plane_fs(repo)
+    assert any("AGENTS.md: exceeds 80 lines" in f for f in cp_findings)
+    assert any("CLAUDE.md: must be a symlink" in f for f in cp_findings)
+
+
+def test_check_hygiene_ref_scans_history_metadata_and_notebooks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("BQSIM_DENYLIST_FILE", raising=False)
+    monkeypatch.delenv("PUBLIC_HYGIENE_DENYLIST_FILE", raising=False)
+    mod = _load_hygiene_mod()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _seed_clean_git_repo(repo)
+    base_sha = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+    denylist = tmp_path / "external.regex"
+    denylist.write_text("forbidden_codename\n", encoding="utf-8")
+
+    # Commit 1: secret on '++' line + forbidden .pem + dirty non-ASCII notebook + bad message
+    (repo / "app.py").write_text("++forbidden_codename\n", encoding="utf-8")
+    (repo / "cert.pem").write_text("dummy\n", encoding="utf-8")
+    nb_dirty = {
+        "cells": [{"cell_type": "code", "outputs": [{"text": ["hi"]}], "execution_count": 1}]
+    }
+    (repo / "café.ipynb").write_text(json.dumps(nb_dirty), encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "app.py", "cert.pem", "café.ipynb"], check=True
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-qm", "wip: forbidden_codename"], check=True
+    )
+
+    # Commit 2: removes secret and .pem from HEAD, cleans notebook — history must still fail!
+    (repo / "app.py").write_text("x = 'clean'\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "rm", "-q", "cert.pem"], check=True)
+    nb_clean = {"cells": [{"cell_type": "code", "outputs": [], "execution_count": None}]}
+    (repo / "café.ipynb").write_text(json.dumps(nb_clean), encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "app.py", "café.ipynb"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "cleanup"], check=True)
+
+    findings = mod.scan_ref_and_commits(
+        repo, "HEAD", base_sha, denylist_path=str(denylist), require_denylist=True
+    )
+    assert any("commit-range:cert.pem: forbidden file" in f for f in findings)
+    assert any("commit-meta:" in f and "denylist:line-1" in f for f in findings)
+    assert any(":app.py:1: matched denylist:line-1" in f for f in findings)
+    assert any(":café.ipynb: cell 0 has non-empty outputs" in f for f in findings)
+
+    # Scoped --remote scans commits even when another remote already tracks HEAD
+    head_sha = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+    subprocess.run(
+        ["git", "-C", str(repo), "update-ref", "refs/remotes/private/main", head_sha],
+        check=True,
+    )
+    scoped_findings = mod.scan_ref_and_commits(
+        repo,
+        "HEAD",
+        "0" * 40,
+        remote_name="origin",
+        denylist_path=str(denylist),
+        require_denylist=True,
+    )
+    assert any(":app.py:1: matched denylist:line-1" in f for f in scoped_findings)
 
 
 def test_ops_create_bucket_refuses_unlabeled_existing_bucket() -> None:

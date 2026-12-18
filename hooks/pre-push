@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+remote_name="${1:-}"
+repo_root="$(git rev-parse --show-toplevel)"
+checker="$repo_root/scripts/check_hygiene.py"
+python_bin="/usr/bin/python3"
+if [[ ! -x "$python_bin" ]]; then
+  python_bin="$(command -v python3)"
+fi
+
+"$python_bin" -IB "$checker" --require-denylist </dev/null
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [[ -z "${local_sha:-}" || "$local_sha" =~ ^0+$ ]]; then
+    continue
+  fi
+  args=(--check-ref "$local_sha" --base "${remote_sha:-}" --require-denylist)
+  if [[ -n "$remote_name" ]]; then
+    args+=(--remote "$remote_name")
+  fi
+  "$python_bin" -IB "$checker" "${args[@]}" </dev/null
+done
