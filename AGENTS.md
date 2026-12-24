@@ -9,6 +9,7 @@
 | :--- | :--- |
 | `AGENTS.md` / `GEMINI.md` / `CLAUDE.md` | Layer 1 — Bootloader & invariants (`<=80` lines; symlinks -> `AGENTS.md`) |
 | `docs/llms.txt` | Machine-readable index of topology, CLI, domain packs, tables, and invariants |
+| `docs/SECURITY.md` | Threat model, trust boundaries, residency split, and accepted trade-offs |
 | `docs/customer-data-swap.md` | Schema-mapping guide for swapping synthetic data with customer CSV/Parquet |
 | `bqsim/` | Core engine (`cli.py`, `config.py`, `ops.py`, `pdf.py`, `schema_map.py`) |
 | `packs/<pack>/` | Self-contained domain packs (`resort_campaigns/` active; `urban_geospatial/` stub) |

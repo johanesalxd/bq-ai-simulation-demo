@@ -64,6 +64,7 @@ Synthetic or Customer CSV/Parquet + GCS PDFs (--data-dir + schema_map.yaml)
 - `notebooks/01_campaign_simulation_and_forecasting.ipynb`: Acts 1–4 storybook with Plotly visuals and collapsible SQL blocks (output-free in git).
 - `notebooks/02_multimodal_voc_and_geospatial.ipynb`: Acts 5–8 storybook with live semantic search and geospatial visuals (output-free in git).
 - `docs/customer-data-swap.md`: Guide for mapping external customer CSV/Parquet files via `--data-dir` and `schema_map.yaml`.
+- `docs/SECURITY.md`: Threat model, trust boundaries, residency split, and accepted trade-offs.
 - `scripts/check_hygiene.py`: Layer 5 deterministic scanner (Layer 1 control-plane + `docs/llms.txt`, secrets, internal links, retired models, output-free notebooks, forbidden paths, optional/fail-closed external denylist, and `--check-ref`/`--base` commit-history scan).
 - `hooks/pre-push`: Fail-closed Git pre-push hook invoking `scripts/check_hygiene.py --require-denylist` (enable via `git config core.hooksPath hooks`).
 - `tests/test_core.py` & `.github/workflows/ci.yml`: Offline CI (`ruff`, `pytest`, `check_hygiene.py`).
